@@ -17,7 +17,10 @@ export type WeatherSourceId =
   | 'ensemble_206'
   | 'minutely_15'
   | 'previous_runs'
-  | 'rainviewer_radar';
+  | 'rainviewer_radar'
+  | 'spatial_ring'
+  | 'bmkg_nowcast_cap'
+  | 'aviation_metar';
 
 export type RainVerdict = 'WILL_RAIN' | 'LIKELY_RAIN' | 'RAIN_WATCH' | 'DRY';
 
@@ -28,7 +31,8 @@ export type SourceCategory =
   | 'Regional High-Res'
   | 'Independent Agency'
   | 'Super-Ensemble'
-  | 'Nowcast/Radar';
+  | 'Nowcast/Radar'
+  | 'Ground Observation';
 
 export type RainRegime = 'stratiform' | 'convective' | 'mixed' | 'dry';
 export type RunStability = 'locked' | 'trending_wet' | 'flip_flop' | 'unknown';
@@ -49,6 +53,45 @@ export interface RadarNowcastTelemetry {
   verdict: RadarNowcastVerdict;
   summary: string;
   sampledAt: string | null;
+}
+
+export interface MetarObservation {
+  icaoId: string;
+  stationName: string;
+  distanceKm: number;
+  observedAt: string;
+  ageMinutes: number;
+  rawOb: string;
+  tempC: number | null;
+  dewPointC: number | null;
+  status: 'raining_now' | 'storm_vicinity' | 'dry_observed';
+  wxTokens: string[];
+  summary: string;
+}
+
+export interface BmkgNowcastWarning {
+  id: string;
+  headline: string;
+  event: string;
+  severity: string;
+  certainty: string;
+  effectiveIso: string;
+  expiresIso: string;
+  effectiveMs: number;
+  expiresMs: number;
+  areaDesc: string;
+  description: string;
+  matchLevel: 'inside_polygon' | 'near_polygon' | 'province_only';
+  nearestPolygonKm: number | null;
+  webUrl: string | null;
+}
+
+export interface BackupObservationsTelemetry {
+  metar: MetarObservation | null;
+  bmkgWarnings: BmkgNowcastWarning[];
+  activeLocalWarning: BmkgNowcastWarning | null;
+  spatialRingActive: boolean;
+  spatialRadiusKm: number;
 }
 
 export interface SourceReading {
@@ -90,6 +133,8 @@ export interface HourlyConsensusPoint {
   regime: RainRegime;
   runStability: RunStability;
   radarVerdict: RadarNowcastVerdict | null;
+  spatialMaxMm: number;
+  spatialWetPoints: number;
   judgementScore: number;
   judgementGates: JudgementGate[];
   judgementReason: string;
@@ -256,6 +301,7 @@ export interface FusedWeatherResponse {
   backtest: BacktestAuditSummary;
   radar: RadarMetadata;
   radarNowcast: RadarNowcastTelemetry;
+  backupObservations: BackupObservationsTelemetry;
   westJava: WestJavaRegionalContext;
 }
 

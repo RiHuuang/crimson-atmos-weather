@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { CloudDrizzle, CloudRain, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
+import { AlertTriangle, CloudDrizzle, CloudRain, RadioTower, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
 import type { FusedWeatherResponse } from '../../types/weather';
 import { AnimatedNumber } from '../motion/AnimatedNumber';
 import { AtmosphericCanvas } from '../motion/AtmosphericCanvas';
@@ -95,6 +95,38 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                   <span className="text-[var(--ok-mint)]">
                     · BMKG {data.westJava.bmkgStationName}
                     {data.westJava.bmkgCurrentDesc ? ` (${data.westJava.bmkgCurrentDesc})` : ''}
+                  </span>
+                )}
+              </div>
+            )}
+            {(data.backupObservations?.activeLocalWarning || data.backupObservations?.metar) && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {data.backupObservations.activeLocalWarning && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
+                      data.backupObservations.activeLocalWarning.matchLevel === 'inside_polygon'
+                        ? 'border-[#FF6B8B]/55 bg-[#7F1D1D]/65 text-[#FFE4E6]'
+                        : 'border-[#FBBF24]/45 bg-[#451A03]/65 text-[#FEF3C7]'
+                    }`}
+                    title={data.backupObservations.activeLocalWarning.description}
+                  >
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    BMKG Live Warning: {data.backupObservations.activeLocalWarning.headline}
+                  </span>
+                )}
+                {data.backupObservations.metar && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[9.5px] font-medium ${
+                      data.backupObservations.metar.status === 'raining_now'
+                        ? 'border-[#7CE8FF]/45 bg-[#0C2634]/70 text-[var(--rain-ice)]'
+                        : data.backupObservations.metar.status === 'storm_vicinity'
+                          ? 'border-[#FBBF24]/35 bg-[#2D1F08]/65 text-[var(--watch-amber)]'
+                          : 'border-[var(--border-subtle)] bg-[#1A050C]/65 text-[var(--text-secondary)]'
+                    }`}
+                    title={data.backupObservations.metar.rawOb}
+                  >
+                    <RadioTower className="h-2.5 w-2.5 shrink-0" />
+                    {data.backupObservations.metar.summary}
                   </span>
                 )}
               </div>

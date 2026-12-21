@@ -211,6 +211,7 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                             int active = 0;
                             double[] mmBuf = new double[models.length];
                             double spreadSum = 0;
+                            double dewSum = 0;
                             int spreadN = 0;
                             double clmSum = 0;
                             int clmN = 0;
@@ -225,7 +226,10 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                                 JSONArray tArr = hourly.optJSONArray("temperature_2m_" + m);
                                 JSONArray dArr = hourly.optJSONArray("dew_point_2m_" + m);
                                 if (tArr != null && dArr != null && i < tArr.length() && !tArr.isNull(i) && !dArr.isNull(i)) {
-                                    spreadSum += Math.max(0, tArr.optDouble(i, 20) - dArr.optDouble(i, 18));
+                                    double tv = tArr.optDouble(i, 20);
+                                    double dv = dArr.optDouble(i, 18);
+                                    spreadSum += Math.max(0, tv - dv);
+                                    dewSum += dv;
                                     spreadN++;
                                 }
                                 JSONArray clArr = hourly.optJSONArray("cloud_cover_low_" + m);
@@ -245,8 +249,11 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                                 double p25Mm = sorted[active / 4];
                                 double ratio = (double) votes / active;
                                 double avgSpread = spreadN > 0 ? spreadSum / spreadN : 2.0;
+                                double avgDew = spreadN > 0 ? dewSum / spreadN : 22.0;
                                 double avgClm = clmN > 0 ? clmSum / clmN : 70.0;
-                                boolean physicsOk = avgClm >= 35.0 && (avgSpread <= 5.0 || medianMm >= 1.8);
+                                // Tropical-safe virga veto: humid tropical air (Td >= 18°C) is convective fuel, not dry virga
+                                boolean virgaVeto = ((avgDew < 18.0 && avgSpread > 5.5) || avgSpread > 8.8) && medianMm < 1.8;
+                                boolean physicsOk = avgClm >= 30.0 && !virgaVeto;
 
                                 String tIso = times.getString(i);
                                 String hh = tIso.length() >= 13 ? tIso.substring(11, 13) : "00";
@@ -269,7 +276,12 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                 String gpsTag = usingPreciseGps ? " · GPS" : "";
                 String titleTag = bmkgAdm4 != null ? (gpsTag + " · BMKG + 5-MODEL") : (gpsTag + " · 5-MODEL JUDGE");
                 String condLabel = (bmkgDesc != null && !bmkgDesc.isEmpty()) ? bmkgDesc + " (BMKG)" : wmoLabel(wmo);
-                if (bmkgWetSoon && verdictText.startsWith("Confirmed Dry")) {
+
+                // Native METAR ground observation backup (Java has zero CORS restrictions)
+                String metarAlert = fetchNearbyMetarRainAlert(lat, lon);
+                if (metarAlert != null && verdictText.startsWith("Confirmed Dry")) {
+                    verdictText = metarAlert;
+                } else if (bmkgWetSoon && verdictText.startsWith("Confirmed Dry")) {
                     verdictText = "BMKG local rain alert · Watching West Java corridor";
                 }
 
@@ -346,6 +358,49 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
             }
         }
         return bestIdx >= 0 ? codes[bestIdx] : null;
+    }
+
+    private static String fetchNearbyMetarRainAlert(double lat, double lon) {
+        try {
+            String url = "https://aviationweather.gov/api/data/metar?bbox="
+                + String.format(java.util.Locale.US, "%.3f,%.3f,%.3f,%.3f", lat - 0.35, lon - 0.35, lat + 0.35, lon + 0.35)
+                + "&hours=2&format=json";
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(4000);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setRequestProperty("User-Agent", "CrimsonAtmosWidget/2.2");
+            String body;
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+                body = sb.toString();
+            } finally {
+                conn.disconnect();
+            }
+            JSONArray arr = new JSONArray(body);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                double mLat = o.optDouble("lat", 999);
+                double mLon = o.optDouble("lon", 999);
+                double dLatKm = (mLat - lat) * 111.0;
+                double dLonKm = (mLon - lon) * 111.0 * Math.cos(Math.toRadians(lat));
+                double distKm = Math.hypot(dLatKm, dLonKm);
+                if (distKm > 28.0) continue;
+                String raw = o.optString("rawOb", "");
+                int rmkIdx = raw.indexOf(" RMK ");
+                String mainBody = rmkIdx >= 0 ? raw.substring(0, rmkIdx) : raw;
+                String wx = (o.optString("wxString", "") + " " + mainBody).toUpperCase();
+                if (wx.matches(".*(^|\\s)(\\+|-)?(TSRA|TSGR|SHRA|RA|DZ|TS)(\\s|$).*")) {
+                    String icao = o.optString("icaoId", "METAR");
+                    return "LIVE METAR " + icao + ": Rain observed nearby (" + Math.round(distKm) + " km)";
+                }
+            }
+        } catch (Exception ignored) {
+            // Optional backup only
+        }
+        return null;
     }
 
     private static JSONObject httpGetJson(String urlStr) throws Exception {

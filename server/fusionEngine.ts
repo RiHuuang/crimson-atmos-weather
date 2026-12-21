@@ -765,6 +765,17 @@ export function fuseWeatherSources(
   const aqiTimeIndex = new Map<string, number>();
   raw.airQuality?.hourly?.time?.forEach((t, i) => aqiTimeIndex.set(t, i));
 
+  // Build lookup maps for the 5-point ±11 km spatial neighborhood ring
+  const spatialRing = raw.spatialRing ?? [];
+  const spatialRingActive = spatialRing.length >= 2;
+  const spatialTimeMaps = spatialRing.map((loc) => {
+    const map = new Map<string, number>();
+    loc.hourly?.time?.forEach((t, idx) => map.set(t, idx));
+    return map;
+  });
+  const SPATIAL_MODELS = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless'] as const;
+  const backupObs = raw.backupObservations;
+
   // Align 15-min preceding bins strictly to their owning forward hour [HH:00..HH:59]
   // e.g. 18:15 (18:00–18:15), 18:30, 18:45, 19:00 (18:45–19:00) all belong to hour 18
   const m15List: Minutely15Point[] = [];
@@ -1343,9 +1354,38 @@ export function fuseWeatherSources(
       });
     }
 
-    // Gate 3: Atmospheric Physics (Cirrus-Only Veto + Virga Evaporation Veto + Subsidence)
-    const cirrusVeto = cloudLowMidPct < 35 && consensusMm < 1.5;
-    const virgaVeto = dewSpreadC > 5.0 && consensusMm < 1.8;
+    // 5-Point ±11 km Spatial Neighborhood Ring (same exact forward hour accTimeStr = i+1)
+    let spatialMaxMm = 0;
+    let spatialWetPoints = 0;
+    if (spatialRingActive) {
+      for (let pIdx = 0; pIdx < spatialRing.length; pIdx++) {
+        const sIdx = spatialTimeMaps[pIdx].get(accTimeStr);
+        if (sIdx === undefined) continue;
+        const sHourly = spatialRing[pIdx].hourly;
+        let ptMaxMm = 0;
+        let ptLightModels = 0;
+        for (const sm of SPATIAL_MODELS) {
+          const mm = getNumericSeries(sHourly, `precipitation_${sm}`)?.[sIdx] ?? null;
+          if (mm != null && Number.isFinite(mm)) {
+            if (mm > ptMaxMm) ptMaxMm = mm;
+            if (mm > spatialMaxMm) spatialMaxMm = mm;
+            if (mm >= 0.15) ptLightModels++;
+          }
+        }
+        if (ptMaxMm >= 0.25 || ptLightModels >= 2) {
+          spatialWetPoints++;
+        }
+      }
+      spatialMaxMm = Number(spatialMaxMm.toFixed(2));
+    }
+    const spatialRainSignal =
+      spatialMaxMm >= 0.15 ? (computeModelRainSignal(spatialMaxMm, null, null) ?? 0) : 0;
+
+    // Gate 3: Atmospheric Physics (Tropical-Safe Virga Veto + Cirrus-Only Veto + Subsidence)
+    // Humid tropical air (Td >= 18°C, T-Td 5–8°C) is pre-storm convective fuel, NOT arid virga!
+    const cirrusVeto = cloudLowMidPct < 30 && consensusMm < 1.5;
+    const virgaVeto =
+      ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8) && consensusMm < 1.8;
     const subsidenceWarn = pressureDelta3h >= 2.2 && consensusMm < 1.5;
     const physicsVeto = cirrusVeto || virgaVeto;
 
@@ -1362,7 +1402,7 @@ export function fuseWeatherSources(
       label: 'Atmosphere & Virga',
       status: physicsVeto ? 'veto' : subsidenceWarn || regime === 'convective' ? 'warn' : 'pass',
       detail: virgaVeto
-        ? `Dry air virga risk (T-Td ${dewSpreadC.toFixed(1)}°C)`
+        ? `Dry air virga risk (T-Td ${dewSpreadC.toFixed(1)}°C, Td ${dewPointC.toFixed(0)}°C)`
         : cirrusVeto
           ? `High cirrus only (Low/Mid cloud ${cloudLowMidPct}%)`
           : regime === 'convective'
@@ -1390,6 +1430,21 @@ export function fuseWeatherSources(
       });
     }
 
+    // Check active BMKG CAP 1.2 Warning overlap for this exact hour window [epochMs, epochMs + 1h)
+    const activeWarning = backupObs?.activeLocalWarning ?? null;
+    const hourEndMs = epochMs + 3600_000;
+    const bmkgCapOverlaps = Boolean(
+      activeWarning && epochMs < activeWarning.expiresMs && hourEndMs > activeWarning.effectiveMs
+    );
+    const bmkgCapInside = bmkgCapOverlaps && activeWarning?.matchLevel === 'inside_polygon';
+
+    // Check fresh Live Ground METAR observation (<= 90m old)
+    const metar = backupObs?.metar ?? null;
+    const metarFresh = Boolean(metar && metar.ageMinutes <= 90);
+    const metarRainingNear = Boolean(
+      metarFresh && metar!.status === 'raining_now' && metar!.distanceKm <= 22
+    );
+
     // Gate 5: Live RainViewer Doppler Radar & 15-Min Nowcast Judge (+0h and +1h only)
     let radarVerdictForHour: RadarNowcastVerdict | null = null;
     let radarForcedConfirm = false;
@@ -1411,7 +1466,7 @@ export function fuseWeatherSources(
         });
       } else if (rn.verdict === 'approaching') {
         consensusProb = clamp(consensusProb + 0.12, 0, 0.98);
-        if (leadHours <= 1 && (m15HourSum != null && m15HourSum >= 0.25)) {
+        if (leadHours <= 1 && m15HourSum != null && m15HourSum >= 0.25) {
           radarForcedConfirm = true;
         }
         gates.push({
@@ -1422,7 +1477,8 @@ export function fuseWeatherSources(
         });
       } else if (rn.verdict === 'dry_veto') {
         const m15Dry = m15HourSum == null || m15HourSum < 0.12;
-        if (leadHours === 0 && m15Dry) {
+        const groundOverridesDryRadar = metarRainingNear || bmkgCapInside;
+        if (leadHours === 0 && m15Dry && !groundOverridesDryRadar) {
           radarHardVeto = true;
           consensusProb *= 0.45;
           gates.push({
@@ -1431,7 +1487,14 @@ export function fuseWeatherSources(
             status: 'veto',
             detail: 'Sky echo-free overhead & 45 km upwind',
           });
-        } else if (leadHours === 1 && regime === 'convective' && m15Dry) {
+        } else if (leadHours === 0 && groundOverridesDryRadar) {
+          gates.push({
+            id: 'radar',
+            label: 'Live Doppler',
+            status: 'warn',
+            detail: 'Radar clear, overridden by live ground/BMKG observation',
+          });
+        } else if (leadHours === 1 && regime === 'convective' && m15Dry && !groundOverridesDryRadar) {
           consensusProb *= 0.78;
           gates.push({
             id: 'radar',
@@ -1443,6 +1506,129 @@ export function fuseWeatherSources(
       }
     }
 
+    // Anti-False-Negative Backup 1: 5-Point ±11 km Spatial Neighborhood Convective Rescue
+    let spatialRescued = false;
+    if (
+      spatialRingActive &&
+      spatialMaxMm >= 0.45 &&
+      spatialWetPoints >= 2 &&
+      !physicsVeto &&
+      !radarHardVeto &&
+      ((ensembleRainProb != null && ensembleRainProb >= 0.48) ||
+        capeMax >= 550 ||
+        (bmkgSignal != null && bmkgSignal >= 0.6) ||
+        modelsAgreeingRain >= 2)
+    ) {
+      const rescuedProb = clamp(
+        0.3 * consensusProb + 0.7 * Math.max(ensembleRainProb ?? 0.52, spatialRainSignal),
+        0,
+        0.88
+      );
+      if (rescuedProb > consensusProb + 0.04) {
+        spatialRescued = true;
+      }
+      consensusProb = Math.max(consensusProb, rescuedProb);
+      consensusMm = Math.max(consensusMm, Number((spatialMaxMm * 0.4).toFixed(2)));
+    }
+    if (spatialRingActive && (spatialWetPoints >= 2 || (leadHours >= 0 && leadHours <= 24))) {
+      gates.push({
+        id: 'spatial',
+        label: 'Spatial ±11km',
+        status: spatialWetPoints >= 2 ? 'pass' : spatialWetPoints === 1 && spatialMaxMm >= 0.4 ? 'warn' : 'veto',
+        detail: `${spatialWetPoints}/${spatialRing.length} pts wet · peak ${spatialMaxMm.toFixed(1)} mm`,
+      });
+    }
+
+    // Anti-False-Negative Backup 2: Ensemble-Backed Humid Tropical Recall Rescue
+    let ensembleRescued = false;
+    if (
+      ensembleRainProb != null &&
+      ensembleRainProb >= 0.58 &&
+      dewPointC >= 19.5 &&
+      cloudLowMidPct >= 45 &&
+      !physicsVeto &&
+      !radarHardVeto
+    ) {
+      const floorProb = clamp(ensembleRainProb * 0.88, 0.55, 0.84);
+      if (floorProb > consensusProb + 0.05) {
+        ensembleRescued = true;
+      }
+      consensusProb = Math.max(consensusProb, floorProb);
+      consensusMm = Math.max(consensusMm, precipP50Mm, 0.25);
+    }
+
+    // Anti-False-Negative Backup 3: Official BMKG Live Nowcast CAP 1.2 Warning Gate
+    let bmkgCapForcedConfirm = false;
+    if (bmkgCapOverlaps && activeWarning) {
+      if (activeWarning.matchLevel === 'inside_polygon') {
+        consensusProb = Math.max(consensusProb, 0.82);
+        consensusMm = Math.max(consensusMm, 1.2);
+        bmkgCapForcedConfirm =
+          !physicsVeto &&
+          (ensembleRainProb == null ||
+            ensembleRainProb >= 0.35 ||
+            spatialWetPoints >= 1 ||
+            radarVerdictForHour === 'confirmed_overhead' ||
+            radarVerdictForHour === 'approaching');
+        gates.push({
+          id: 'bmkg_cap',
+          label: 'BMKG Live Warning',
+          status: 'pass',
+          detail: `${activeWarning.event} (inside active warning polygon)`,
+        });
+      } else if (activeWarning.matchLevel === 'near_polygon') {
+        consensusProb = clamp(Math.max(consensusProb + 0.14, 0.58), 0, 0.88);
+        gates.push({
+          id: 'bmkg_cap',
+          label: 'BMKG Live Warning',
+          status: 'warn',
+          detail: `${activeWarning.event} (${activeWarning.nearestPolygonKm != null ? `${activeWarning.nearestPolygonKm} km away` : '<15 km away'})`,
+        });
+      }
+    }
+
+    // Anti-False-Negative Backup 4: Live Ground METAR Station Observation Gate (+0h/+1h)
+    let metarForcedConfirm = false;
+    if (metarFresh && metar && (leadHours === 0 || leadHours === 1)) {
+      if (metarRainingNear) {
+        if (leadHours === 0) {
+          consensusProb = Math.max(consensusProb, 0.84);
+          consensusMm = Math.max(consensusMm, 0.8);
+          metarForcedConfirm = !physicsVeto && radarVerdictForHour !== 'dry_veto';
+          gates.push({
+            id: 'metar',
+            label: 'Ground METAR',
+            status: 'pass',
+            detail: metar.summary,
+          });
+        } else {
+          consensusProb = clamp(Math.max(consensusProb + 0.16, 0.56), 0, 0.88);
+          gates.push({
+            id: 'metar',
+            label: 'Ground METAR',
+            status: 'warn',
+            detail: metar.summary,
+          });
+        }
+      } else if (metar.status === 'storm_vicinity' && metar.distanceKm <= 30) {
+        consensusProb = clamp(consensusProb + 0.12, 0, 0.86);
+        gates.push({
+          id: 'metar',
+          label: 'Ground METAR',
+          status: 'warn',
+          detail: metar.summary,
+        });
+      } else if (metar.status === 'dry_observed' && leadHours === 0) {
+        // Informational only: never hard-veto distant convective rain from one airport station
+        gates.push({
+          id: 'metar',
+          label: 'Ground METAR',
+          status: 'pass',
+          detail: metar.summary,
+        });
+      }
+    }
+
     consensusProb = clamp(consensusProb, 0, 0.99);
 
     // Final 4-Tier Verdict & Plain-English Judgement Explanation
@@ -1450,26 +1636,38 @@ export function fuseWeatherSources(
     let rainVerdict: RainVerdict = 'DRY';
     let judgementReason = `Low rain risk (${Math.round(consensusProb * 100)}%) across active models.`;
 
-    if (radarForcedConfirm && !physicsVeto) {
+    if ((radarForcedConfirm || metarForcedConfirm || bmkgCapForcedConfirm) && !physicsVeto) {
       rainVerdict = 'WILL_RAIN';
-      judgementReason = `Confirmed by live Doppler radar (${raw.radarNowcast.overheadDbz || raw.radarNowcast.approachingDbz1h} dBZ) + multi-model consensus.`;
+      if (radarForcedConfirm) {
+        judgementReason = `Confirmed by live Doppler radar (${raw.radarNowcast.overheadDbz || raw.radarNowcast.approachingDbz1h} dBZ) + multi-model consensus.`;
+      } else if (metarForcedConfirm && metar) {
+        judgementReason = `Confirmed by live ground station observation (${metar.summary}).`;
+      } else if (activeWarning) {
+        judgementReason = `Confirmed by active BMKG CAP warning (${activeWarning.event}) + corroborating signals.`;
+      }
     } else if (radarHardVeto) {
       rainVerdict = consensusProb >= 0.3 ? 'RAIN_WATCH' : 'DRY';
       judgementReason = 'Live Doppler radar shows clear sky overhead & 45 km upwind — NWP false alarm vetoed.';
     } else if (physicsVeto) {
       rainVerdict = consensusProb >= 0.32 ? 'RAIN_WATCH' : 'DRY';
       judgementReason = virgaVeto
-        ? `Dry sub-cloud air (T-Td ${dewSpreadC.toFixed(1)}°C) likely evaporates light rain (virga).`
+        ? `Dry sub-cloud air (T-Td ${dewSpreadC.toFixed(1)}°C, Td ${dewPointC.toFixed(0)}°C) likely evaporates light rain (virga).`
         : `Mostly high cirrus clouds (Low/Mid ${cloudLowMidPct}%) — insufficient rain depth.`;
     } else if (g1Pass && g2Pass && intensityOk && !runFlipPenalty) {
       rainVerdict = 'WILL_RAIN';
       judgementReason = `All gates locked: ${sharpModelsAgreeing}/${sharpModelsTotal} sharp 1h models, ${modelsAgreeingRain}/${totalActiveModels} centers, ${ensembleRainProb != null ? `${Math.round(ensembleRainProb * 100)}% of ${ensembleMembers.length} EPS` : 'high intensity'}.`;
     } else if (
       consensusProb >= 0.55 ||
-      (ensembleRainProb != null && ensembleRainProb >= 0.6 && consensusMm >= 0.2)
+      (ensembleRainProb != null && ensembleRainProb >= 0.58 && !physicsVeto && !radarHardVeto)
     ) {
       rainVerdict = 'LIKELY_RAIN';
-      if (runFlipPenalty) {
+      if (bmkgCapOverlaps && activeWarning) {
+        judgementReason = `Active BMKG warning nearby (${activeWarning.event}) lifts rain risk to ${Math.round(consensusProb * 100)}%.`;
+      } else if (spatialRescued) {
+        judgementReason = `Spatial ±11km backup caught storms (${spatialWetPoints}/${spatialRing.length} pts wet, peak ${spatialMaxMm.toFixed(1)} mm) missed at exact grid point.`;
+      } else if (ensembleRescued && ensembleRainProb != null) {
+        judgementReason = `Humid tropical rescue: ${Math.round(ensembleRainProb * 100)}% of ${ensembleMembers.length || 206}-EPS members wet despite deterministic grid miss.`;
+      } else if (runFlipPenalty) {
         judgementReason = `High rain chance (${Math.round(consensusProb * 100)}%), held at Likely due to single-run flip-flop.`;
       } else if (regime === 'convective') {
         judgementReason = `Patchy convective showers (${Math.round(consensusProb * 100)}%) — cells nearby, exact-point hit uncertain.`;
@@ -1528,6 +1726,8 @@ export function fuseWeatherSources(
       regime,
       runStability,
       radarVerdict: radarVerdictForHour,
+      spatialMaxMm,
+      spatialWetPoints,
       judgementScore,
       judgementGates: gates,
       judgementReason,
@@ -1886,6 +2086,58 @@ export function fuseWeatherSources(
     licenseNote: 'Open Radar Tiles',
   });
 
+  sourcesAudit.push({
+    id: 'spatial_ring',
+    name: '5-Point ±11 km Spatial Neighborhood Ring',
+    shortName: 'Spatial Ring',
+    provider: 'Open-Meteo Multi-Point (ECMWF + ICON + GFS)',
+    category: 'Nowcast/Radar',
+    weightPct: 0,
+    tempMaeC: null,
+    brierScore: null,
+    status: spatialRingActive ? 'online' : 'degraded',
+    currentTempC: null,
+    currentPrecipMm: hourly[currIdx]?.spatialMaxMm ?? null,
+    horizonHours: spatialRingActive ? Math.min(96, spatialRing[0].hourly.time.length) : 0,
+    licenseNote: 'Open-Meteo CC BY 4.0',
+  });
+
+  if (backupObs?.bmkgWarnings?.length) {
+    sourcesAudit.push({
+      id: 'bmkg_nowcast_cap',
+      name: 'BMKG Live Nowcast CAP 1.2 Alerts',
+      shortName: 'BMKG CAP',
+      provider: 'BMKG Indonesia (Early Warning Polygons)',
+      category: 'Ground Observation',
+      weightPct: 0,
+      tempMaeC: null,
+      brierScore: null,
+      status: 'online',
+      currentTempC: null,
+      currentPrecipMm: null,
+      horizonHours: backupObs.bmkgWarnings.length,
+      licenseNote: 'BMKG Open CAP 1.2',
+    });
+  }
+
+  if (backupObs?.metar) {
+    sourcesAudit.push({
+      id: 'aviation_metar',
+      name: `Live METAR (${backupObs.metar.icaoId} · ${backupObs.metar.distanceKm.toFixed(0)} km)`,
+      shortName: `METAR ${backupObs.metar.icaoId}`,
+      provider: 'AviationWeather.gov / NOAA Surface Obs',
+      category: 'Ground Observation',
+      weightPct: 0,
+      tempMaeC: null,
+      brierScore: null,
+      status: 'online',
+      currentTempC: backupObs.metar.tempC,
+      currentPrecipMm: null,
+      horizonHours: backupObs.metar.ageMinutes,
+      licenseNote: 'Public Domain ICAO METAR',
+    });
+  }
+
   const activeSourcesCount = sourcesAudit.filter((s) => s.status !== 'degraded').length;
   calibration.summary.ensembleMemberCount = ensembleMembers.length;
   calibration.summary.activeSourcesCount = activeSourcesCount;
@@ -1933,6 +2185,13 @@ export function fuseWeatherSources(
       generated: raw.rainViewer?.generated ?? Math.floor(Date.now() / 1000),
     },
     radarNowcast: raw.radarNowcast,
+    backupObservations: backupObs ?? {
+      metar: null,
+      bmkgWarnings: [],
+      activeLocalWarning: null,
+      spatialRingActive,
+      spatialRadiusKm: 11,
+    },
     westJava,
   };
 }

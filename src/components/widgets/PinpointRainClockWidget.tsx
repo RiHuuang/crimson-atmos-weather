@@ -59,6 +59,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
 
   const quickEighteen = dayHours.find((h) => h.hourLabel === '18:00');
   const radar = data.radarNowcast;
+  const backupObs = data.backupObservations;
 
   return (
     <InteractiveWidgetCard
@@ -180,6 +181,15 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                   Sharp 1h: <strong className="text-[var(--text-primary)]">{activeHour.sharpModelsAgreeing}/{activeHour.sharpModelsTotal}</strong>
                   {' · '}
                   Regime: <strong className="capitalize text-[var(--accent-warm)]">{activeHour.regime}</strong>
+                  {(backupObs?.spatialRingActive || activeHour.spatialMaxMm > 0) && (
+                    <>
+                      {' · '}
+                      ±11 km Ring:{' '}
+                      <strong className="font-mono-num text-[var(--rain-ice)]">
+                        {activeHour.spatialWetPoints}/5 pts ({activeHour.spatialMaxMm.toFixed(1)} mm)
+                      </strong>
+                    </>
+                  )}
                 </span>
                 <span className="font-mono-num text-[var(--text-muted)]">
                   p25–p90: {activeHour.precipP25Mm.toFixed(1)}–{activeHour.precipP90Mm.toFixed(1)} mm · T-Td {activeHour.dewSpreadC.toFixed(1)}°
@@ -211,20 +221,32 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
           )}
         </AnimatePresence>
 
-        {/* Live Doppler Telemetry & Quick Jump Row */}
+        {/* Live Doppler, Ground Backup Telemetry & Quick Jump Row */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-          <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
-            <Radio
-              className={`h-3 w-3 ${
-                radar.verdict === 'confirmed_overhead' || radar.verdict === 'approaching'
-                  ? 'text-[var(--rain-ice)]'
-                  : radar.verdict === 'dry_veto'
-                    ? 'text-[var(--ok-mint)]'
-                    : 'text-[var(--text-muted)]'
-              }`}
-            />
-            <span className="truncate max-w-[300px] sm:max-w-[380px]">{radar.summary}</span>
-          </span>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5">
+              <Radio
+                className={`h-3 w-3 ${
+                  radar.verdict === 'confirmed_overhead' || radar.verdict === 'approaching'
+                    ? 'text-[var(--rain-ice)]'
+                    : radar.verdict === 'dry_veto'
+                      ? 'text-[var(--ok-mint)]'
+                      : 'text-[var(--text-muted)]'
+                }`}
+              />
+              <span className="truncate max-w-[260px] sm:max-w-[340px]">{radar.summary}</span>
+            </span>
+            {backupObs?.metar && (
+              <span className="font-mono-num text-[10px] text-[var(--accent-warm)]">
+                {backupObs.metar.summary}
+              </span>
+            )}
+            {backupObs?.activeLocalWarning && (
+              <span className="text-[10px] font-semibold text-[#FF9EB1]">
+                BMKG CAP: {backupObs.activeLocalWarning.event}
+              </span>
+            )}
+          </div>
           {quickEighteen && activeHour?.hourLabel !== '18:00' && (
             <button
               type="button"

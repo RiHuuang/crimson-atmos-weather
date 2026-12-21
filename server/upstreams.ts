@@ -1,5 +1,15 @@
-import type { RadarNowcastTelemetry, SourceCategory, WeatherSourceId } from '../src/types/weather.js';
+import type {
+  BackupObservationsTelemetry,
+  RadarNowcastTelemetry,
+  SourceCategory,
+  WeatherSourceId,
+} from '../src/types/weather.js';
 import { findNearestBmkgStation, type BmkgWestJavaStation } from '../src/constants/westJava.js';
+import {
+  emptyBackupObservations,
+  fetchBmkgNowcastWarnings,
+  fetchNearestMetar,
+} from './backupObservations.js';
 import { sampleLiveRadarNowcast, unavailableRadarTelemetry } from './radarNowcast.js';
 
 export interface DeterministicModelMeta {
@@ -318,6 +328,8 @@ export interface RawUpstreamBundle {
   sevenTimer: SevenTimerPayload | null;
   rainViewer: RainViewerPayload | null;
   radarNowcast: RadarNowcastTelemetry;
+  spatialRing: OpenMeteoMultiModelPayload[] | null;
+  backupObservations: BackupObservationsTelemetry;
   previousRuns: PreviousRunsPayload | null;
   backtestPeriodLabel: string;
 }
@@ -448,28 +460,54 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
   const sevenTimerUrl = `https://www.7timer.info/bin/civil.php?lon=${lon.toFixed(3)}&lat=${lat.toFixed(3)}&ac=0&unit=metric&output=json&tzshift=0`;
   const rainViewerUrl = 'https://api.rainviewer.com/public/weather-maps.json';
 
+  // 5-point ±0.10° (~11 km) spatial neighborhood batch query (center + N/S/W/E)
+  const spatialLats = [lat, lat + 0.1, lat - 0.1, lat, lat].map((v) => v.toFixed(4)).join(',');
+  const spatialLons = [lon, lon, lon, lon - 0.1, lon + 0.1].map((v) => v.toFixed(4)).join(',');
+  const spatialRingUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${spatialLats}&longitude=${spatialLons}` +
+    `&hourly=precipitation,showers,weather_code&models=ecmwf_ifs,icon_seamless,gfs_seamless&forecast_days=4&timezone=auto`;
+
+  const nearestStation = findNearestBmkgStation(lat, lon)?.station ?? null;
+
   const isBrowser = typeof window !== 'undefined';
   const metHeaders = isBrowser
     ? undefined
     : {
-        'User-Agent': 'CrimsonAtmosWeather/2.0 (https://open-meteo.com; open-source-weather-dashboard)',
+        'User-Agent': 'CrimsonAtmosWeather/2.2 (https://open-meteo.com; open-source-weather-dashboard)',
       };
 
-  const [coreRes, physRes, ensRes, currRes, aqiRes, metRes, bmkgRes, nwsRes, timerRes, radarRes, prevRes] =
-    await Promise.allSettled([
-      fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(coreMultiModelUrl, 20000),
-      fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(physicsUrl, 16000),
-      fetchJsonWithTimeout<OpenMeteoEnsemblePayload>(ensembleUrl, 18000),
-      fetchJsonWithTimeout<OpenMeteoCurrentPayload>(currentUrl, 12000),
-      fetchJsonWithTimeout<OpenMeteoAirQualityPayload>(aqiUrl, 12000),
-      fetchJsonWithTimeout<MetNorwayPayload>(metNorwayUrl, 9000, metHeaders),
-      fetchBmkgWestJava(lat, lon),
-      fetchUsNwsHourly(lat, lon),
-      // Skip 7Timer in browser since its server omits Access-Control-Allow-Origin
-      isBrowser ? Promise.resolve(null) : fetchJsonWithTimeout<SevenTimerPayload>(sevenTimerUrl, 3200),
-      fetchJsonWithTimeout<RainViewerPayload>(rainViewerUrl, 7000),
-      fetchPreviousRunsCached(lat, lon),
-    ]);
+  const [
+    coreRes,
+    physRes,
+    ensRes,
+    currRes,
+    aqiRes,
+    metRes,
+    bmkgRes,
+    nwsRes,
+    timerRes,
+    radarRes,
+    prevRes,
+    spatialRes,
+    bmkgCapRes,
+    metarRes,
+  ] = await Promise.allSettled([
+    fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(coreMultiModelUrl, 20000),
+    fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(physicsUrl, 16000),
+    fetchJsonWithTimeout<OpenMeteoEnsemblePayload>(ensembleUrl, 18000),
+    fetchJsonWithTimeout<OpenMeteoCurrentPayload>(currentUrl, 12000),
+    fetchJsonWithTimeout<OpenMeteoAirQualityPayload>(aqiUrl, 12000),
+    fetchJsonWithTimeout<MetNorwayPayload>(metNorwayUrl, 9000, metHeaders),
+    fetchBmkgWestJava(lat, lon),
+    fetchUsNwsHourly(lat, lon),
+    // Skip 7Timer in browser since its server omits Access-Control-Allow-Origin
+    isBrowser ? Promise.resolve(null) : fetchJsonWithTimeout<SevenTimerPayload>(sevenTimerUrl, 3200),
+    fetchJsonWithTimeout<RainViewerPayload>(rainViewerUrl, 7000),
+    fetchPreviousRunsCached(lat, lon),
+    fetchJsonWithTimeout<OpenMeteoMultiModelPayload[] | OpenMeteoMultiModelPayload>(spatialRingUrl, 10000),
+    fetchBmkgNowcastWarnings(lat, lon, nearestStation),
+    fetchNearestMetar(lat, lon),
+  ]);
 
   // Merge split core 11-model and 3-model deep physics payloads cleanly
   let multiModel: OpenMeteoMultiModelPayload | null =
@@ -505,6 +543,27 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
       ? prevRes.value
       : { payload: null, periodLabel: 'Previous-runs archive unavailable' };
 
+  const rawSpatial = spatialRes.status === 'fulfilled' ? spatialRes.value : null;
+  const spatialRing: OpenMeteoMultiModelPayload[] | null = rawSpatial
+    ? Array.isArray(rawSpatial)
+      ? rawSpatial.filter((loc) => Boolean(loc?.hourly?.time?.length))
+      : rawSpatial?.hourly?.time?.length
+        ? [rawSpatial]
+        : null
+    : null;
+
+  const bmkgWarnings = bmkgCapRes.status === 'fulfilled' ? bmkgCapRes.value : [];
+  const activeLocalWarning =
+    bmkgWarnings.find((w) => w.matchLevel === 'inside_polygon' || w.matchLevel === 'near_polygon') ?? null;
+  const metar = metarRes.status === 'fulfilled' ? metarRes.value : null;
+
+  const backupObservations: BackupObservationsTelemetry = {
+    ...emptyBackupObservations(Boolean(spatialRing && spatialRing.length >= 2)),
+    metar,
+    bmkgWarnings,
+    activeLocalWarning,
+  };
+
   return {
     multiModel,
     ensemble: ensRes.status === 'fulfilled' ? ensRes.value : null,
@@ -516,6 +575,8 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
     sevenTimer: timerRes.status === 'fulfilled' ? timerRes.value : null,
     rainViewer,
     radarNowcast,
+    spatialRing,
+    backupObservations,
     previousRuns: prev.payload,
     backtestPeriodLabel: prev.periodLabel,
   };
