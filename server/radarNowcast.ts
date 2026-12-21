@@ -1,4 +1,5 @@
 import type { RadarNowcastTelemetry, RadarNowcastVerdict } from '../src/types/weather.js';
+import { isInWestJavaRegion } from '../src/constants/westJava.js';
 
 export interface RainViewerTileMeta {
   host?: string;
@@ -188,16 +189,20 @@ interface FrameSample {
   near15kmMeanDbz: number;
   upwindMaxDbz: number;
   upwindWetFrac: number;
+  corridorMaxDbz: number;
+  corridorWetFrac: number;
 }
 
 function analyzeTileFrame(
   rgba: Uint8ClampedArray,
   coords: TilePixelCoords,
-  windDirFromDeg: number
+  windDirFromDeg: number,
+  westJavaCorridor: boolean
 ): FrameSample {
   const { px, py, kmPerPx } = coords;
   const overheadRadiusPx = Math.max(3, Math.round(6 / kmPerPx));
   const nearRadiusPx = Math.max(6, Math.round(16 / kmPerPx));
+  const corridorRadiusPx = Math.max(12, Math.round(28 / kmPerPx));
   const upwindMaxPx = Math.max(18, Math.round(45 / kmPerPx));
 
   // Meteorological wind direction is where wind comes FROM (0°=North -> upwind is North -> -Y on tile)
@@ -221,6 +226,10 @@ function analyzeTileFrame(
   let upwindMax = 0;
   let upwindWet = 0;
   let upwindCount = 0;
+
+  let corridorMax = 0;
+  let corridorWet = 0;
+  let corridorCount = 0;
 
   const yMin = Math.max(0, py - upwindMaxPx);
   const yMax = Math.min(255, py + upwindMaxPx);
@@ -249,6 +258,13 @@ function analyzeTileFrame(
         nearSum += dbz;
       }
 
+      // West Java 360° orographic/sea-breeze convective storm ring (6–28 km)
+      if (westJavaCorridor && dist > overheadRadiusPx && dist <= corridorRadiusPx) {
+        corridorCount++;
+        if (dbz > corridorMax) corridorMax = dbz;
+        if (dbz >= 26) corridorWet++;
+      }
+
       if (dist > overheadRadiusPx && dist <= upwindMaxPx) {
         // Check angular alignment within ±50° of upwind steering vector (cos(50°) ≈ 0.64)
         const dot = (dx * upwindUx + dy * upwindUy) / dist;
@@ -269,6 +285,8 @@ function analyzeTileFrame(
     near15kmMeanDbz: nearCount > 0 ? nearSum / nearCount : 0,
     upwindMaxDbz: upwindMax,
     upwindWetFrac: upwindCount > 0 ? upwindWet / upwindCount : 0,
+    corridorMaxDbz: corridorMax,
+    corridorWetFrac: corridorCount > 0 ? corridorWet / corridorCount : 0,
   };
 }
 
@@ -296,6 +314,7 @@ export async function sampleLiveRadarNowcast(
 
   const recentFrames = past.slice(-3); // t-20m, t-10m, t-0m
   const coords = latLonToTilePixel(lat, lon, 7);
+  const westJavaCorridor = isInWestJavaRegion(lat, lon);
 
   const urls = recentFrames.map(
     (f) => `${host}${f.path}/256/7/${coords.tileX}/${coords.tileY}/0/0_0.png`
@@ -305,7 +324,7 @@ export async function sampleLiveRadarNowcast(
   const validSamples: FrameSample[] = [];
   for (const rgba of decoded) {
     if (rgba) {
-      validSamples.push(analyzeTileFrame(rgba, coords, windDirFromDeg));
+      validSamples.push(analyzeTileFrame(rgba, coords, windDirFromDeg, westJavaCorridor));
     }
   }
 
@@ -316,16 +335,19 @@ export async function sampleLiveRadarNowcast(
   const coverageActive = validSamples.some((s) => s.tileHasAnyEcho);
 
   const overheadDbz = Math.round(latest.overheadMaxDbz);
-  const approachingDbz1h = Math.round(
-    latest.upwindWetFrac >= 0.04 ? latest.upwindMaxDbz : Math.min(latest.upwindMaxDbz, 18)
-  );
+  const upwindDbz = latest.upwindWetFrac >= 0.04 ? latest.upwindMaxDbz : Math.min(latest.upwindMaxDbz, 18);
+  const corridorDbz =
+    westJavaCorridor && latest.corridorWetFrac >= 0.04
+      ? latest.corridorMaxDbz
+      : 0;
+  const approachingDbz1h = Math.round(Math.max(upwindDbz, corridorDbz));
 
   let echoTrend: RadarNowcastTelemetry['echoTrend'] = 'dry';
   if (latest.near15kmMeanDbz > earliest.near15kmMeanDbz + 2.5) {
     echoTrend = 'intensifying';
   } else if (latest.near15kmMeanDbz < earliest.near15kmMeanDbz - 2.5) {
     echoTrend = 'clearing';
-  } else if (latest.overheadMaxDbz >= 20 || latest.upwindMaxDbz >= 22) {
+  } else if (latest.overheadMaxDbz >= 20 || approachingDbz1h >= 22) {
     echoTrend = 'steady';
   }
 
@@ -335,12 +357,17 @@ export async function sampleLiveRadarNowcast(
   if (overheadDbz >= 22 && latest.overheadWetFrac >= 0.12) {
     verdict = 'confirmed_overhead';
     summary = `Live Doppler confirms active rain overhead (${overheadDbz} dBZ, ${echoTrend})`;
-  } else if (approachingDbz1h >= 24 && latest.upwindWetFrac >= 0.06) {
+  } else if (upwindDbz >= 24 && latest.upwindWetFrac >= 0.06) {
     verdict = 'approaching';
-    summary = `Live Doppler tracking ${approachingDbz1h} dBZ storm cell upwind (6–45 km inbound)`;
+    summary = `Live Doppler tracking ${Math.round(upwindDbz)} dBZ storm cell upwind (6–45 km inbound)`;
+  } else if (westJavaCorridor && corridorDbz >= 28 && latest.corridorWetFrac >= 0.05) {
+    verdict = 'approaching';
+    summary = `West Java corridor: ${Math.round(corridorDbz)} dBZ convective cell within 28 km (${echoTrend})`;
   } else if (coverageActive && overheadDbz < 18 && approachingDbz1h < 18) {
     verdict = 'dry_veto';
-    summary = 'Live Doppler radar online — sky echo-free overhead & 45 km upwind';
+    summary = westJavaCorridor
+      ? 'West Java Doppler online — sky echo-free overhead & 45 km corridor'
+      : 'Live Doppler radar online — sky echo-free overhead & 45 km upwind';
   } else if (coverageActive) {
     verdict = 'no_coverage';
     summary = `Weak/scattered radar trace (${Math.max(overheadDbz, approachingDbz1h)} dBZ) nearby`;

@@ -1,4 +1,5 @@
 import type { RadarNowcastTelemetry, SourceCategory, WeatherSourceId } from '../src/types/weather.js';
+import { findNearestBmkgStation, type BmkgWestJavaStation } from '../src/constants/westJava.js';
 import { sampleLiveRadarNowcast, unavailableRadarTelemetry } from './radarNowcast.js';
 
 export interface DeterministicModelMeta {
@@ -272,12 +273,47 @@ export interface PreviousRunsPayload {
   };
 }
 
+export interface BmkgWeatherEntry {
+  datetime: string;
+  local_datetime?: string;
+  t?: number;
+  tcc?: number;
+  hu?: number;
+  ws?: number;
+  wd_deg?: number;
+  weather?: number;
+  weather_desc?: string;
+  weather_desc_en?: string;
+}
+
+export interface BmkgPayload {
+  lokasi?: {
+    adm4?: string;
+    desa?: string;
+    kecamatan?: string;
+    kotkab?: string;
+    provinsi?: string;
+    lat?: number;
+    lon?: number;
+  };
+  data?: Array<{
+    cuaca?: BmkgWeatherEntry[][];
+  }>;
+}
+
+export interface BmkgStationMatch {
+  station: BmkgWestJavaStation;
+  distanceKm: number;
+  payload: BmkgPayload;
+}
+
 export interface RawUpstreamBundle {
   multiModel: OpenMeteoMultiModelPayload | null;
   ensemble: OpenMeteoEnsemblePayload | null;
   currentAndNowcast: OpenMeteoCurrentPayload | null;
   airQuality: OpenMeteoAirQualityPayload | null;
   metNorway: MetNorwayPayload | null;
+  bmkg: BmkgStationMatch | null;
   usNws: UsNwsHourlyPayload | null;
   sevenTimer: SevenTimerPayload | null;
   rainViewer: RainViewerPayload | null;
@@ -336,6 +372,23 @@ async function fetchPreviousRunsCached(lat: number, lon: number) {
     return { payload, periodLabel };
   } catch {
     return { payload: null, periodLabel: 'Previous-runs archive unavailable' };
+  }
+}
+
+async function fetchBmkgWestJava(lat: number, lon: number): Promise<BmkgStationMatch | null> {
+  const nearest = findNearestBmkgStation(lat, lon);
+  if (!nearest) return null;
+  const url = `https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=${nearest.station.adm4}`;
+  try {
+    const payload = await fetchJsonWithTimeout<BmkgPayload>(url, 7500);
+    if (!payload?.data?.[0]?.cuaca?.length) return null;
+    return {
+      station: nearest.station,
+      distanceKm: nearest.distanceKm,
+      payload,
+    };
+  } catch {
+    return null;
   }
 }
 
@@ -402,7 +455,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
         'User-Agent': 'CrimsonAtmosWeather/2.0 (https://open-meteo.com; open-source-weather-dashboard)',
       };
 
-  const [coreRes, physRes, ensRes, currRes, aqiRes, metRes, nwsRes, timerRes, radarRes, prevRes] =
+  const [coreRes, physRes, ensRes, currRes, aqiRes, metRes, bmkgRes, nwsRes, timerRes, radarRes, prevRes] =
     await Promise.allSettled([
       fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(coreMultiModelUrl, 20000),
       fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(physicsUrl, 16000),
@@ -410,6 +463,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
       fetchJsonWithTimeout<OpenMeteoCurrentPayload>(currentUrl, 12000),
       fetchJsonWithTimeout<OpenMeteoAirQualityPayload>(aqiUrl, 12000),
       fetchJsonWithTimeout<MetNorwayPayload>(metNorwayUrl, 9000, metHeaders),
+      fetchBmkgWestJava(lat, lon),
       fetchUsNwsHourly(lat, lon),
       // Skip 7Timer in browser since its server omits Access-Control-Allow-Origin
       isBrowser ? Promise.resolve(null) : fetchJsonWithTimeout<SevenTimerPayload>(sevenTimerUrl, 3200),
@@ -457,6 +511,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
     currentAndNowcast,
     airQuality: aqiRes.status === 'fulfilled' ? aqiRes.value : null,
     metNorway: metRes.status === 'fulfilled' ? metRes.value : null,
+    bmkg: bmkgRes.status === 'fulfilled' ? bmkgRes.value : null,
     usNws: nwsRes.status === 'fulfilled' ? nwsRes.value : null,
     sevenTimer: timerRes.status === 'fulfilled' ? timerRes.value : null,
     rainViewer,

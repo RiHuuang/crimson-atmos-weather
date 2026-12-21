@@ -14,10 +14,13 @@ import type {
   RunStability,
   SourceReading,
   SourceSkillAudit,
+  WestJavaRegionalContext,
 } from '../src/types/weather.js';
+import { findNearestBmkgStation, isInWestJavaRegion } from '../src/constants/westJava.js';
 import {
   DETERMINISTIC_MODELS,
   PREVIOUS_RUNS_MODELS,
+  type BmkgPayload,
   type MetNorwayPayload,
   type PreviousRunsPayload,
   type RawUpstreamBundle,
@@ -552,6 +555,74 @@ function buildMetNorwayMap(payload: MetNorwayPayload | null): Map<number, Hourly
   return map;
 }
 
+interface BmkgHourlyEntry {
+  tempC: number | null;
+  humidity: number | null;
+  cloudCover: number | null;
+  windKmh: number | null;
+  precipMm: number;
+  rainSignal: number;
+  wmoCode: number;
+  descId: string;
+  descEn: string;
+}
+
+function buildBmkgMap(payload: BmkgPayload | null | undefined): {
+  map: Map<number, BmkgHourlyEntry>;
+  firstEntry: BmkgHourlyEntry | null;
+} {
+  const map = new Map<number, BmkgHourlyEntry>();
+  let firstEntry: BmkgHourlyEntry | null = null;
+  const days = payload?.data?.[0]?.cuaca;
+  if (!days?.length) return { map, firstEntry };
+
+  for (const dayArr of days) {
+    if (!Array.isArray(dayArr)) continue;
+    for (const entry of dayArr) {
+      const ms = Date.parse(entry.datetime);
+      if (!Number.isFinite(ms)) continue;
+      const epochHour = Math.floor(ms / 3600_000);
+      const code = entry.weather ?? 2;
+
+      // Calibrated BMKG weather code -> rain probability signal & intensity estimate
+      let rainSignal = 0.06;
+      let precipMm = 0;
+      if (code === 95 || code === 97) {
+        rainSignal = 0.9;
+        precipMm = 4.5;
+      } else if (code === 65) {
+        rainSignal = 0.88;
+        precipMm = 5.0;
+      } else if (code === 63) {
+        rainSignal = 0.78;
+        precipMm = 2.2;
+      } else if (code === 60 || code === 61 || code === 80) {
+        rainSignal = 0.62;
+        precipMm = 0.7;
+      }
+
+      const mapped: BmkgHourlyEntry = {
+        tempC: entry.t != null ? entry.t : null,
+        humidity: entry.hu != null ? entry.hu : null,
+        cloudCover: entry.tcc != null ? entry.tcc : null,
+        windKmh: entry.ws != null ? Number(entry.ws.toFixed(1)) : null,
+        precipMm,
+        rainSignal,
+        wmoCode: code,
+        descId: entry.weather_desc ?? '',
+        descEn: entry.weather_desc_en ?? '',
+      };
+
+      if (!firstEntry) firstEntry = mapped;
+      // BMKG slots are 3-hourly; populate h, h+1, h+2
+      for (let offset = 0; offset < 3; offset++) {
+        map.set(epochHour + offset, mapped);
+      }
+    }
+  }
+  return { map, firstEntry };
+}
+
 interface UsNwsEntry {
   tempC: number | null;
   popPct: number | null;
@@ -683,6 +754,8 @@ export function fuseWeatherSources(
   const baseTau = calibration.calibratedThreshold; // hard floor >= 0.72
 
   const metMap = buildMetNorwayMap(raw.metNorway);
+  const bmkgParsed = buildBmkgMap(raw.bmkg?.payload);
+  const bmkgMap = bmkgParsed.map;
   const nwsMap = buildUsNwsMap(raw.usNws);
   const timerMap = buildSevenTimerMap(raw.sevenTimer);
   const ensembleMembers = getEnsembleMemberArrays(raw.ensemble);
@@ -981,6 +1054,46 @@ export function fuseWeatherSources(
       });
     }
 
+    // Official BMKG West Java agency blend (14% national agency authority)
+    const bmkgEntry = bmkgMap.get(epochHour);
+    let bmkgSignal: number | null = null;
+    if (bmkgEntry) {
+      sourceHourCoverage['bmkg_official'] = (sourceHourCoverage['bmkg_official'] ?? 0) + 1;
+      if (isCurrentHour || i === 0) {
+        sourceCurrentTemp['bmkg_official'] = bmkgEntry.tempC;
+        sourceCurrentPrecip['bmkg_official'] = bmkgEntry.precipMm;
+      }
+      if (bmkgEntry.tempC != null) {
+        tempSum += bmkgEntry.tempC * 0.16;
+        tempWeightSum += 0.16;
+        validTemps.push(bmkgEntry.tempC);
+      }
+      if (bmkgEntry.humidity != null) {
+        humSum += bmkgEntry.humidity;
+        humN++;
+      }
+      if (bmkgEntry.cloudCover != null) {
+        cloudSum += bmkgEntry.cloudCover;
+        cloudN++;
+      }
+      bmkgSignal = bmkgEntry.rainSignal;
+      const bmkgAgrees = bmkgSignal >= 0.58;
+      totalActiveModels++;
+      if (bmkgAgrees) modelsAgreeingRain++;
+      perSource.push({
+        sourceId: 'bmkg_official',
+        label: 'BMKG',
+        tempC: bmkgEntry.tempC,
+        precipMm: bmkgEntry.precipMm,
+        probPct: Math.round(bmkgSignal * 100),
+        rainSignal: Number(bmkgSignal.toFixed(2)),
+        agreesRain: bmkgAgrees,
+        isSharpHourly: false,
+        isFlatBlock: true,
+        weatherCode: bmkgEntry.wmoCode,
+      });
+    }
+
     // US National Weather Service official human-reviewed forecast (when in US)
     const nwsEntry = nwsMap.get(epochHour);
     let nwsSignal: number | null = null;
@@ -1100,6 +1213,7 @@ export function fuseWeatherSources(
     }
 
     const agencySigs: Array<{ sig: number; w: number }> = [];
+    if (bmkgSignal != null) agencySigs.push({ sig: bmkgSignal, w: 0.14 });
     if (metSignal != null) agencySigs.push({ sig: metSignal, w: 0.1 });
     if (nwsSignal != null) agencySigs.push({ sig: nwsSignal, w: 0.08 });
     if (timerSignal != null) agencySigs.push({ sig: timerSignal, w: 0.03 });
@@ -1651,6 +1765,24 @@ export function fuseWeatherSources(
     licenseNote: 'CC BY 4.0',
   });
 
+  if ((sourceHourCoverage['bmkg_official'] ?? 0) > 0 && raw.bmkg) {
+    sourcesAudit.push({
+      id: 'bmkg_official',
+      name: `BMKG Official (${raw.bmkg.station.kotkab})`,
+      shortName: 'BMKG',
+      provider: 'BMKG Indonesia · West Java Station',
+      category: 'Independent Agency',
+      weightPct: 14.0,
+      tempMaeC: null,
+      brierScore: null,
+      status: (sourceHourCoverage['bmkg_official'] ?? 0) >= 36 ? 'online' : 'partial',
+      currentTempC: sourceCurrentTemp['bmkg_official'] ?? null,
+      currentPrecipMm: sourceCurrentPrecip['bmkg_official'] ?? null,
+      horizonHours: sourceHourCoverage['bmkg_official'] ?? 0,
+      licenseNote: `adm4 ${raw.bmkg.station.adm4}`,
+    });
+  }
+
   if ((sourceHourCoverage['us_nws'] ?? 0) > 0) {
     sourcesAudit.push({
       id: 'us_nws',
@@ -1769,6 +1901,21 @@ export function fuseWeatherSources(
     utcOffsetSeconds,
   };
 
+  const inWestJava = isInWestJavaRegion(meta.latitude, meta.longitude);
+  const nearestMeta = findNearestBmkgStation(meta.latitude, meta.longitude);
+  const bmkgNow = bmkgMap.get(localIsoToEpochHour(current.time, utcOffsetSeconds)) ?? bmkgParsed.firstEntry;
+
+  const westJava: WestJavaRegionalContext = {
+    inWestJava,
+    zone: raw.bmkg?.station.zone ?? nearestMeta?.station.zone ?? null,
+    bmkgStationName: raw.bmkg?.station.kotkab ?? nearestMeta?.station.kotkab ?? null,
+    bmkgAdm4: raw.bmkg?.station.adm4 ?? nearestMeta?.station.adm4 ?? null,
+    bmkgDistanceKm: raw.bmkg?.distanceKm ?? nearestMeta?.distanceKm ?? null,
+    bmkgCurrentDesc: bmkgNow?.descId || null,
+    bmkgCurrentDescEn: bmkgNow?.descEn || null,
+    elevationM: raw.bmkg?.station.elevationM ?? nearestMeta?.station.elevationM ?? null,
+  };
+
   return {
     location,
     fetchedAt: new Date().toISOString(),
@@ -1786,5 +1933,6 @@ export function fuseWeatherSources(
       generated: raw.rainViewer?.generated ?? Math.floor(Date.now() / 1000),
     },
     radarNowcast: raw.radarNowcast,
+    westJava,
   };
 }

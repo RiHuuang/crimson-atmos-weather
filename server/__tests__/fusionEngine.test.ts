@@ -7,6 +7,7 @@ import {
   localIsoToEpochHour,
 } from '../fusionEngine.js';
 import { classifyRainViewerPixel, latLonToTilePixel, unavailableRadarTelemetry } from '../radarNowcast.js';
+import { findNearestBmkgStation, isInWestJavaRegion } from '../../src/constants/westJava.js';
 import type { PreviousRunsPayload, RawUpstreamBundle } from '../upstreams.js';
 
 function makeHourlyTimes(hours = 192, startIso = '2026-12-21T00:00'): string[] {
@@ -65,6 +66,7 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
       currentAndNowcast: null,
       airQuality: null,
       metNorway: null,
+      bmkg: null,
       usNws: null,
       sevenTimer: null,
       rainViewer: null,
@@ -134,6 +136,7 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
         currentAndNowcast: null,
         airQuality: null,
         metNorway: null,
+        bmkg: null,
         usNws: null,
         sevenTimer: null,
         rainViewer: null,
@@ -179,6 +182,7 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
         currentAndNowcast: null,
         airQuality: null,
         metNorway: null,
+        bmkg: null,
         usNws: null,
         sevenTimer: null,
         rainViewer: null,
@@ -207,6 +211,7 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
         currentAndNowcast: null,
         airQuality: null,
         metNorway: null,
+        bmkg: null,
         usNws: null,
         sevenTimer: null,
         rainViewer: null,
@@ -267,5 +272,77 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
     expect(computeModelRainSignal(0.03, 3, null)!).toBeLessThan(0.08);
     expect(computeModelRainSignal(0.0, 2, 80)!).toBeLessThanOrEqual(0.35);
     expect(computeModelRainSignal(2.2, 63, 95)!).toBeGreaterThan(0.9);
+  });
+
+  it('matches West Java BMKG stations and fuses official BMKG weather codes', () => {
+    expect(isInWestJavaRegion(-6.9175, 107.6191)).toBe(true);
+    expect(isInWestJavaRegion(51.5074, -0.1278)).toBe(false);
+
+    const bdg = findNearestBmkgStation(-6.9175, 107.6191);
+    expect(bdg?.station.adm4).toBe('32.73.05.1001');
+    const crb = findNearestBmkgStation(-6.732, 108.5523);
+    expect(crb?.station.name).toBe('Cirebon');
+    expect(findNearestBmkgStation(51.5074, -0.1278)).toBeNull();
+
+    const times = makeHourlyTimes(192);
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = {
+      time: times,
+      temperature_2m_ecmwf_ifs: times.map(() => 23),
+      precipitation_ecmwf_ifs: times.map(() => 1.5),
+      dew_point_2m_ecmwf_ifs: times.map(() => 22),
+      cloud_cover_low_ecmwf_ifs: times.map(() => 85),
+      cloud_cover_mid_ecmwf_ifs: times.map(() => 80),
+    };
+    const fused = fuseWeatherSources(
+      {
+        multiModel: {
+          latitude: -6.9175,
+          longitude: 107.6191,
+          timezone: 'Asia/Jakarta',
+          utc_offset_seconds: 25200,
+          hourly: hourlyData,
+        },
+        ensemble: null,
+        currentAndNowcast: null,
+        airQuality: null,
+        metNorway: null,
+        bmkg: {
+          station: bdg!.station,
+          distanceKm: 0,
+          payload: {
+            data: [
+              {
+                cuaca: [
+                  [
+                    {
+                      datetime: '2026-12-21T11:00:00Z', // 18:00 WIB
+                      t: 22,
+                      hu: 92,
+                      tcc: 98,
+                      ws: 3.5,
+                      weather: 63,
+                      weather_desc: 'Hujan Sedang',
+                      weather_desc_en: 'Moderate Rain',
+                    },
+                  ],
+                ],
+              },
+            ],
+          },
+        },
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: unavailableRadarTelemetry(),
+        previousRuns: null,
+        backtestPeriodLabel: 'BMKG fixture',
+      },
+      { name: 'Bandung', admin1: 'Jawa Barat', country: 'Indonesia', latitude: -6.9175, longitude: 107.6191 }
+    );
+
+    expect(fused.westJava.inWestJava).toBe(true);
+    expect(fused.westJava.bmkgAdm4).toBe('32.73.05.1001');
+    expect(fused.sourcesAudit.some((s) => s.id === 'bmkg_official' && s.weightPct === 14)).toBe(true);
+    expect(fused.hourly[18].perSourceBreakdown.some((b) => b.sourceId === 'bmkg_official' && b.agreesRain)).toBe(true);
   });
 });

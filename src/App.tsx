@@ -14,9 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  WEST_JAVA_PRESET_CITIES,
+} from './constants/westJava';
+import {
+  acquirePreciseLocation,
   detectIpLocationClient,
   getFusedWeather,
-  reverseGeocodeClient,
+  getSavedPreciseLocation,
   searchCitiesClient,
 } from './lib/weatherService';
 import { MobileDownloadModal } from './components/widgets/MobileDownloadModal';
@@ -64,13 +68,7 @@ type ExpandedWidgetId =
   | 'atmo'
   | 'sun';
 
-const PRESET_CITIES: GeocodeResult[] = [
-  { name: 'Jakarta', admin1: 'Jakarta', country: 'Indonesia', latitude: -6.2088, longitude: 106.8456 },
-  { name: 'Tokyo', admin1: 'Tokyo', country: 'Japan', latitude: 35.6762, longitude: 139.6503 },
-  { name: 'London', admin1: 'England', country: 'United Kingdom', latitude: 51.5074, longitude: -0.1278 },
-  { name: 'New York', admin1: 'New York', country: 'United States', latitude: 40.7128, longitude: -74.006 },
-  { name: 'Zurich', admin1: 'Zurich', country: 'Switzerland', latitude: 47.3769, longitude: 8.5417 },
-];
+const PRESET_CITIES: GeocodeResult[] = WEST_JAVA_PRESET_CITIES;
 
 const DEFAULT_VISIBLE_WIDGETS: Record<string, boolean> = {
   hero: true,
@@ -178,6 +176,8 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const userPickedCityRef = useRef(false);
+  const [locatingGps, setLocatingGps] = useState(false);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-maroon-theme', themeId);
@@ -233,7 +233,7 @@ export default function App() {
     }
   }, []);
 
-  // Auto-detect approximate location via IP once on normal dashboard load
+  // Bootstrap quickly from saved precise GPS or IP location, then automatically upgrade to live precise GPS
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
@@ -241,10 +241,29 @@ export default function App() {
         await fetchWeather(selectedCity);
         return;
       }
-      const detected = await detectIpLocationClient();
+
+      const savedGps = getSavedPreciseLocation();
+      if (savedGps) {
+        setSelectedCity(savedGps);
+        await fetchWeather(savedGps);
+      } else {
+        const detected = await detectIpLocationClient();
+        if (active && !userPickedCityRef.current) {
+          setSelectedCity(detected);
+          await fetchWeather(detected);
+        }
+      }
+
+      // Auto-request high-accuracy GPS in the background and switch seamlessly if user hasn't picked a city
+      if (!active || userPickedCityRef.current) return;
+      setLocatingGps(true);
+      const gpsLoc = await acquirePreciseLocation({ forceFresh: false });
       if (active) {
-        setSelectedCity(detected);
-        await fetchWeather(detected);
+        setLocatingGps(false);
+        if (gpsLoc && !userPickedCityRef.current) {
+          setSelectedCity(gpsLoc);
+          await fetchWeather(gpsLoc, false);
+        }
       }
     };
     bootstrap();
@@ -298,29 +317,29 @@ export default function App() {
   }, []);
 
   const handleChooseCity = (city: GeocodeResult) => {
-    setSelectedCity(city);
+    userPickedCityRef.current = true;
+    const manualCity: GeocodeResult = { ...city, source: city.source ?? 'manual' };
+    setSelectedCity(manualCity);
     setQuery('');
     setSearchOpen(false);
-    fetchWeather(city, false);
+    fetchWeather(manualCity, false);
   };
 
-  const handleUseMyLocation = () => {
-    if (!navigator.geolocation) {
-      detectIpLocationClient().then((d) => handleChooseCity(d));
+  const handleUseMyLocation = async () => {
+    userPickedCityRef.current = false;
+    setLocatingGps(true);
+    setRefreshing(true);
+    const gpsLoc = await acquirePreciseLocation({ forceFresh: true });
+    setLocatingGps(false);
+    if (gpsLoc) {
+      setSelectedCity(gpsLoc);
+      await fetchWeather(gpsLoc, true);
       return;
     }
-    setRefreshing(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const loc = await reverseGeocodeClient(pos.coords.latitude, pos.coords.longitude);
-        handleChooseCity(loc);
-      },
-      async () => {
-        const loc = await detectIpLocationClient();
-        handleChooseCity(loc);
-      },
-      { timeout: 6000 }
-    );
+    // Fallback to IP location if GPS is blocked or unavailable
+    const fallbackLoc = await detectIpLocationClient();
+    setSelectedCity(fallbackLoc);
+    await fetchWeather(fallbackLoc, false);
   };
 
   const handleSelectDay = (day: DailyConsensusPoint) => {
@@ -393,7 +412,7 @@ export default function App() {
                   Crimson Atmos
                 </div>
                 <div className="text-[10px] font-medium text-[var(--accent-warm)]">
-                  7-Gate · 206-EPS
+                  West Java · BMKG + 206-EPS
                 </div>
               </div>
             </div>
@@ -436,7 +455,7 @@ export default function App() {
                     className="maroon-glass absolute inset-x-0 top-11 z-50 overflow-hidden rounded-2xl p-1.5 shadow-2xl"
                   >
                     <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      {query.trim().length < 2 ? 'Global Reference Cities' : 'Search Results'}
+                      {query.trim().length < 2 ? 'West Java Hubs (BMKG Stations)' : 'West Java & Global Results'}
                     </div>
                     {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
                       <button
@@ -467,11 +486,33 @@ export default function App() {
               whileHover={{ scale: 1.04 }}
               whileTap={{ scale: 0.95 }}
               onClick={handleUseMyLocation}
-              className="maroon-chip inline-flex items-center gap-1.5 rounded-2xl px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer"
-              title="Use My Location"
+              className={`maroon-chip inline-flex items-center gap-1.5 rounded-2xl px-3 py-2 text-[11px] font-semibold cursor-pointer ${
+                selectedCity.source === 'gps'
+                  ? 'border-[#5EF2B6]/45 text-[#DFFCF0]'
+                  : 'text-[var(--text-primary)]'
+              }`}
+              title="Acquire fresh high-accuracy GPS location"
             >
-              <Navigation className="h-3.5 w-3.5 text-[var(--accent-warm)]" />
-              <span className="hidden sm:inline">My Location</span>
+              {locatingGps ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--ok-mint)]" />
+              ) : (
+                <Navigation
+                  className={`h-3.5 w-3.5 ${
+                    selectedCity.source === 'gps'
+                      ? 'text-[var(--ok-mint)]'
+                      : 'text-[var(--accent-warm)]'
+                  }`}
+                />
+              )}
+              <span className="hidden sm:inline">
+                {locatingGps
+                  ? 'Locating…'
+                  : selectedCity.source === 'gps'
+                    ? selectedCity.accuracyMeters
+                      ? `GPS ±${selectedCity.accuracyMeters}m`
+                      : 'Precise GPS'
+                    : 'My Location'}
+              </span>
             </motion.button>
           </div>
 
@@ -656,6 +697,7 @@ export default function App() {
                     data={weather}
                     motionFeel={motionFeel}
                     onExpand={() => setExpandedWidget('radar')}
+                    onSelectCity={handleChooseCity}
                   />
                 )}
 
@@ -728,7 +770,7 @@ export default function App() {
         {/* Footer Attribution */}
         <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
           <span>
-            Open-source 7-gate fusion: ECMWF 9km HRES, ECMWF AIFS AI, DWD ICON, NOAA GFS/HRRR, UKMO, Météo-France AROME, KNMI, DMI, GEM, JMA, CMA, MET Norway, US NWS, 206-Member 6-Center EPS, Previous-Runs Stability & Live RainViewer Doppler dBZ.
+            West Java focus: Official BMKG (32 adm4 stations) + ECMWF 9km HRES, ECMWF AIFS AI, DWD ICON, NOAA GFS/HRRR, UKMO, Météo-France AROME, KNMI, DMI, GEM, JMA, CMA, MET Norway, 206-Member 6-Center EPS, Previous-Runs Stability & Live RainViewer Doppler dBZ.
           </span>
           <span className="font-mono-num">
             {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
@@ -794,7 +836,16 @@ export default function App() {
                 <FullSourceAuditPanel data={weather} tempUnit={tempUnit} />
               )}
               {expandedWidget === 'radar' && (
-                <LiveRadarWidget data={weather} motionFeel={motionFeel} spanClass="" heightClass="h-[360px]" />
+                <LiveRadarWidget
+                  data={weather}
+                  motionFeel={motionFeel}
+                  spanClass=""
+                  heightClass="h-[360px]"
+                  onSelectCity={(city) => {
+                    handleChooseCity(city);
+                    setExpandedWidget(null);
+                  }}
+                />
               )}
               {expandedWidget === 'wind' && (
                 <WindCompassWidget data={weather} windUnit={windUnit} motionFeel={motionFeel} spanClass="" />

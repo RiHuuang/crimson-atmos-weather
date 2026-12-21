@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
 import { Pause, Play, Radio } from 'lucide-react';
-import type { FusedWeatherResponse } from '../../types/weather';
+import type { FusedWeatherResponse, GeocodeResult } from '../../types/weather';
+import { BMKG_WEST_JAVA_STATIONS } from '../../constants/westJava';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
 import type { MotionFeelId } from '../../lib/motionPresets';
 
@@ -10,6 +11,7 @@ interface LiveRadarWidgetProps {
   motionFeel: MotionFeelId;
   spanClass?: string;
   onExpand?: () => void;
+  onSelectCity?: (city: GeocodeResult) => void;
   heightClass?: string;
 }
 
@@ -18,12 +20,17 @@ export const LiveRadarWidget: React.FC<LiveRadarWidgetProps> = ({
   motionFeel,
   spanClass = 'md:col-span-2 lg:col-span-2',
   onExpand,
+  onSelectCity,
   heightClass = 'h-[195px]',
 }) => {
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const radarLayerRef = useRef<L.TileLayer | null>(null);
   const markerRef = useRef<L.CircleMarker | null>(null);
+  const gpsCircleRef = useRef<L.Circle | null>(null);
+  const stationsLayerRef = useRef<L.LayerGroup | null>(null);
+  const onSelectCityRef = useRef(onSelectCity);
+  onSelectCityRef.current = onSelectCity;
 
   const frames = [...data.radar.past, ...data.radar.nowcast];
   const [frameIdx, setFrameIdx] = useState(Math.max(0, frames.length - 1));
@@ -37,26 +44,57 @@ export const LiveRadarWidget: React.FC<LiveRadarWidgetProps> = ({
     const container = mapElRef.current;
     if (!container || mapRef.current) return;
 
+    const initialZoom = data.westJava.inWestJava ? 8 : 6;
     const map = L.map(container, {
       center: [data.location.latitude, data.location.longitude],
-      zoom: 6,
+      zoom: initialZoom,
       zoomControl: true,
       scrollWheelZoom: false,
       attributionControl: true,
     });
 
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 11,
+      maxZoom: 12,
       className: 'maroon-base-tiles',
-      attribution: '&copy; OSM · RainViewer',
+      attribution: '&copy; OSM · RainViewer · BMKG',
     }).addTo(map);
 
+    // Interactive West Java BMKG station pins
+    const group = L.layerGroup().addTo(map);
+    for (const s of BMKG_WEST_JAVA_STATIONS) {
+      if (!s.featured) continue;
+      const pin = L.circleMarker([s.latitude, s.longitude], {
+        radius: 4.5,
+        color: '#F3A68E',
+        fillColor: '#800020',
+        fillOpacity: 0.9,
+        weight: 1.3,
+      });
+      pin.bindTooltip(`${s.name} · ${s.elevationM}m`, {
+        direction: 'top',
+        offset: [0, -6],
+        opacity: 0.92,
+      });
+      pin.on('click', () => {
+        onSelectCityRef.current?.({
+          name: s.name,
+          admin1: s.province,
+          country: 'Indonesia',
+          latitude: s.latitude,
+          longitude: s.longitude,
+          timezone: 'Asia/Jakarta',
+        });
+      });
+      pin.addTo(group);
+    }
+    stationsLayerRef.current = group;
+
     markerRef.current = L.circleMarker([data.location.latitude, data.location.longitude], {
-      radius: 6,
-      color: '#F3A68E',
+      radius: 7,
+      color: '#FFF3EE',
       fillColor: '#D9385A',
-      fillOpacity: 0.95,
-      weight: 2,
+      fillOpacity: 0.98,
+      weight: 2.2,
     }).addTo(map);
 
     mapRef.current = map;
@@ -65,15 +103,35 @@ export const LiveRadarWidget: React.FC<LiveRadarWidgetProps> = ({
       map.remove();
       mapRef.current = null;
       radarLayerRef.current = null;
+      gpsCircleRef.current = null;
+      stationsLayerRef.current = null;
     };
   }, []);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
-    map.setView([data.location.latitude, data.location.longitude], 6, { animate: true });
+    map.setView([data.location.latitude, data.location.longitude], data.westJava.inWestJava ? 8 : 6, {
+      animate: true,
+    });
     markerRef.current?.setLatLng([data.location.latitude, data.location.longitude]);
-  }, [data.location.latitude, data.location.longitude]);
+    markerRef.current?.bringToFront();
+
+    if (gpsCircleRef.current) {
+      map.removeLayer(gpsCircleRef.current);
+      gpsCircleRef.current = null;
+    }
+    if (data.location.source === 'gps') {
+      const radiusMeters = Math.max(450, Math.min(8000, data.location.accuracyMeters ?? 600));
+      gpsCircleRef.current = L.circle([data.location.latitude, data.location.longitude], {
+        radius: radiusMeters,
+        color: '#5EF2B6',
+        weight: 1.4,
+        fillColor: '#5EF2B6',
+        fillOpacity: 0.14,
+      }).addTo(map);
+    }
+  }, [data.location.latitude, data.location.longitude, data.location.source, data.location.accuracyMeters, data.westJava.inWestJava]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -112,7 +170,7 @@ export const LiveRadarWidget: React.FC<LiveRadarWidgetProps> = ({
     <InteractiveWidgetCard
       motionFeel={motionFeel}
       spanClass={spanClass}
-      title="Live Doppler Precipitation Radar"
+      title={data.westJava.inWestJava ? 'West Java Doppler Radar & City Pins' : 'Live Doppler Precipitation Radar'}
       badge={frames.length > 0 ? `${timeLabel} local` : 'RainViewer'}
       layoutId="widget-radar"
       onExpand={onExpand}

@@ -11,6 +11,7 @@ export type WeatherSourceId =
   | 'knmi_seamless'
   | 'dmi_seamless'
   | 'met_norway'
+  | 'bmkg_official'
   | 'us_nws'
   | 'seven_timer'
   | 'ensemble_206'
@@ -199,12 +200,15 @@ export interface RadarMetadata {
 
 export interface LocationInfo {
   name: string;
+  locality?: string;
   admin1?: string;
   country: string;
   latitude: number;
   longitude: number;
   timezone: string;
   utcOffsetSeconds: number;
+  source?: 'gps' | 'ip' | 'manual';
+  accuracyMeters?: number | null;
 }
 
 export interface CurrentConditions {
@@ -229,6 +233,17 @@ export interface CurrentConditions {
   isDay: boolean;
 }
 
+export interface WestJavaRegionalContext {
+  inWestJava: boolean;
+  zone: string | null;
+  bmkgStationName: string | null;
+  bmkgAdm4: string | null;
+  bmkgDistanceKm: number | null;
+  bmkgCurrentDesc: string | null;
+  bmkgCurrentDescEn: string | null;
+  elevationM: number | null;
+}
+
 export interface FusedWeatherResponse {
   location: LocationInfo;
   fetchedAt: string;
@@ -241,13 +256,17 @@ export interface FusedWeatherResponse {
   backtest: BacktestAuditSummary;
   radar: RadarMetadata;
   radarNowcast: RadarNowcastTelemetry;
+  westJava: WestJavaRegionalContext;
 }
 
 export interface GeocodeResult {
   name: string;
+  locality?: string;
   admin1?: string;
   country: string;
   latitude: number;
   longitude: number;
   timezone?: string;
+  source?: 'gps' | 'ip' | 'manual';
+  accuracyMeters?: number | null;
 }

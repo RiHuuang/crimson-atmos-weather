@@ -61,13 +61,22 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
         {/* Header Row */}
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <div className="flex items-center gap-2 text-[var(--accent-warm)]">
+            <div className="flex flex-wrap items-center gap-2 text-[var(--accent-warm)]">
               <MapPin className="h-3.5 w-3.5" />
               <span className="text-xs font-semibold uppercase tracking-[0.16em]">
                 {data.location.country}
               </span>
               <span className="text-[var(--text-muted)]">·</span>
               <span className="font-mono-num text-xs text-[var(--text-secondary)]">{clock}</span>
+              {data.location.source === 'gps' && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#5EF2B6]/40 bg-[#5EF2B6]/12 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[var(--ok-mint)]">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--ok-mint)]" />
+                  GPS{data.location.accuracyMeters ? ` ±${data.location.accuracyMeters}m` : ''}
+                </span>
+              )}
+              <span className="hidden sm:inline font-mono-num text-[10px] text-[var(--text-muted)]">
+                {data.location.latitude.toFixed(4)}°, {data.location.longitude.toFixed(4)}°
+              </span>
             </div>
             <h1 className="font-display mt-1 text-2xl font-bold tracking-tight text-[var(--text-primary)] sm:text-3xl">
               {data.location.name}
@@ -76,6 +85,20 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
               {wmo.label}
               {data.location.admin1 ? ` · ${data.location.admin1}` : ''}
             </p>
+            {data.westJava.inWestJava && data.westJava.zone && (
+              <div className="mt-1.5 inline-flex flex-wrap items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[#1A050C]/65 px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent-warm)]">
+                <span>{data.westJava.zone}</span>
+                {data.westJava.elevationM != null && (
+                  <span className="font-mono-num text-[var(--text-muted)]">· {data.westJava.elevationM}m</span>
+                )}
+                {data.westJava.bmkgStationName && (
+                  <span className="text-[var(--ok-mint)]">
+                    · BMKG {data.westJava.bmkgStationName}
+                    {data.westJava.bmkgCurrentDesc ? ` (${data.westJava.bmkgCurrentDesc})` : ''}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <motion.div

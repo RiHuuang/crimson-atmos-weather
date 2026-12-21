@@ -6,6 +6,8 @@ import android.appwidget.AppWidgetProvider;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.location.Location;
 import android.widget.RemoteViews;
 
 import org.json.JSONArray;
@@ -74,20 +76,87 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
     private void fetchAndUpdate(Context context, AppWidgetManager mgr, int appWidgetId) {
         EXECUTOR.execute(() -> {
             try {
-                double lat = -6.2088;
-                double lon = 106.8456;
-                String cityName = "Jakarta";
+                // Priority 1: Live native Android GPS / Network fix
+                // Priority 2: Saved precise GPS fix from MainActivity / web UI
+                // Priority 3: IP GeoJS (only if inside West Java) -> Bandung fallback
+                double lat = -6.9175;
+                double lon = 107.6191;
+                String cityName = "Bandung";
+                boolean usingPreciseGps = false;
 
-                try {
-                    JSONObject ip = httpGetJson("https://get.geojs.io/v1/ip/geo.json");
-                    if (ip.has("latitude") && ip.has("longitude")) {
-                        lat = Double.parseDouble(ip.getString("latitude"));
-                        lon = Double.parseDouble(ip.getString("longitude"));
+                Location nativeLoc = MainActivity.getBestLastKnownLocation(context);
+                if (nativeLoc != null) {
+                    lat = nativeLoc.getLatitude();
+                    lon = nativeLoc.getLongitude();
+                    usingPreciseGps = true;
+                } else {
+                    SharedPreferences prefs = context.getSharedPreferences(MainActivity.PREFS_NAME, Context.MODE_PRIVATE);
+                    String savedLat = prefs.getString("lat", null);
+                    String savedLon = prefs.getString("lon", null);
+                    String savedLabel = prefs.getString("label", "");
+                    if (savedLat != null && savedLon != null) {
+                        lat = Double.parseDouble(savedLat);
+                        lon = Double.parseDouble(savedLon);
+                        if (savedLabel != null && !savedLabel.isEmpty()) cityName = savedLabel;
+                        usingPreciseGps = true;
                     }
-                    String c = ip.optString("city", "");
-                    if (!c.isEmpty()) cityName = c;
-                } catch (Exception ignored) {
-                    // Fallback to Jakarta
+                }
+
+                if (usingPreciseGps) {
+                    // Reverse geocode precise GPS coordinates to neighborhood / kecamatan name
+                    try {
+                        JSONObject rev = httpGetJson(
+                            "https://api.bigdatacloud.net/data/reverse-geocode-client?latitude="
+                                + lat + "&longitude=" + lon + "&localityLanguage=en"
+                        );
+                        String locality = rev.optString("locality", "");
+                        String city = rev.optString("city", "");
+                        if (!locality.isEmpty()) cityName = locality;
+                        else if (!city.isEmpty()) cityName = city;
+                    } catch (Exception ignored) {
+                        // Keep saved label or fallback
+                    }
+                } else {
+                    try {
+                        JSONObject ip = httpGetJson("https://get.geojs.io/v1/ip/geo.json");
+                        if (ip.has("latitude") && ip.has("longitude")) {
+                            double ipLat = Double.parseDouble(ip.getString("latitude"));
+                            double ipLon = Double.parseDouble(ip.getString("longitude"));
+                            if (ipLat >= -8.0 && ipLat <= -5.7 && ipLon >= 105.0 && ipLon <= 108.95) {
+                                lat = ipLat;
+                                lon = ipLon;
+                                String c = ip.optString("city", "");
+                                if (!c.isEmpty()) cityName = c;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Keep Bandung fallback
+                    }
+                }
+
+                // Nearest official BMKG West Java station lookup
+                String bmkgAdm4 = findNearestBmkgAdm4(lat, lon);
+                String bmkgDesc = null;
+                boolean bmkgWetSoon = false;
+                if (bmkgAdm4 != null) {
+                    try {
+                        JSONObject bmkgJson = httpGetJson("https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=" + bmkgAdm4);
+                        JSONArray dataArr = bmkgJson.optJSONArray("data");
+                        if (dataArr != null && dataArr.length() > 0) {
+                            JSONArray days = dataArr.getJSONObject(0).optJSONArray("cuaca");
+                            if (days != null && days.length() > 0) {
+                                JSONArray day0 = days.getJSONArray(0);
+                                if (day0.length() > 0) {
+                                    JSONObject first = day0.getJSONObject(0);
+                                    bmkgDesc = first.optString("weather_desc_en", first.optString("weather_desc", ""));
+                                    int bCode = first.optInt("weather", 2);
+                                    bmkgWetSoon = bCode == 60 || bCode == 61 || bCode == 63 || bCode == 65 || bCode == 80 || bCode == 95 || bCode == 97;
+                                }
+                            }
+                        }
+                    } catch (Exception ignored) {
+                        // Graceful degradation to 5 global models
+                    }
                 }
 
                 // 5 true 1-hourly sharp flagship models + thermodynamic physics (dew point, low/mid cloud)
@@ -197,10 +266,17 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                     verdictText = fallbackLikely;
                 }
 
+                String gpsTag = usingPreciseGps ? " · GPS" : "";
+                String titleTag = bmkgAdm4 != null ? (gpsTag + " · BMKG + 5-MODEL") : (gpsTag + " · 5-MODEL JUDGE");
+                String condLabel = (bmkgDesc != null && !bmkgDesc.isEmpty()) ? bmkgDesc + " (BMKG)" : wmoLabel(wmo);
+                if (bmkgWetSoon && verdictText.startsWith("Confirmed Dry")) {
+                    verdictText = "BMKG local rain alert · Watching West Java corridor";
+                }
+
                 RemoteViews views = new RemoteViews(context.getPackageName(), R.layout.crimson_weather_widget);
-                views.setTextViewText(R.id.widget_city, cityName.toUpperCase() + " · 5-MODEL JUDGE");
+                views.setTextViewText(R.id.widget_city, cityName.toUpperCase() + titleTag);
                 views.setTextViewText(R.id.widget_temp, Math.round(temp) + "°");
-                views.setTextViewText(R.id.widget_condition, wmoLabel(wmo));
+                views.setTextViewText(R.id.widget_condition, condLabel);
                 views.setTextViewText(R.id.widget_hilo, "H " + Math.round(hi) + "°  ·  L " + Math.round(lo) + "°");
                 views.setTextViewText(R.id.widget_verdict, verdictText);
 
@@ -230,6 +306,46 @@ public class CrimsonAtmosWidgetProvider extends AppWidgetProvider {
                 mgr.partiallyUpdateAppWidget(appWidgetId, errViews);
             }
         });
+    }
+
+    private static String findNearestBmkgAdm4(double lat, double lon) {
+        if (lat < -8.0 || lat > -5.7 || lon < 105.0 || lon > 108.95) return null;
+        double[][] coords = new double[][]{
+            {-6.9175, 107.6191}, // Bandung
+            {-6.8117, 107.6175}, // Lembang
+            {-6.5971, 106.8060}, // Bogor
+            {-6.6756, 106.9477}, // Puncak
+            {-6.1764, 106.8267}, // Jakarta Pusat
+            {-6.4025, 106.7942}, // Depok
+            {-6.2383, 106.9756}, // Bekasi
+            {-6.1783, 106.6319}, // Tangerang
+            {-6.8222, 107.1425}, // Cianjur
+            {-6.9277, 106.9300}, // Sukabumi
+            {-6.3227, 107.3376}, // Karawang
+            {-6.7320, 108.5523}, // Cirebon
+            {-7.2279, 107.9087}, // Garut
+            {-7.3274, 108.2207}, // Tasikmalaya
+            {-7.6848, 108.6503}, // Pangandaran
+            {-6.1200, 106.1503}, // Serang
+        };
+        String[] codes = new String[]{
+            "32.73.05.1001", "32.17.01.2001", "32.71.03.1001", "32.01.25.2001",
+            "31.71.01.1001", "32.76.06.1001", "32.75.01.1001", "36.71.01.1001",
+            "32.03.01.1009", "32.72.01.1001", "32.15.01.1001", "32.74.01.1001",
+            "32.05.01.1001", "32.78.01.1001", "32.18.09.2001", "36.73.01.1001",
+        };
+        int bestIdx = -1;
+        double bestDistSq = Double.MAX_VALUE;
+        for (int i = 0; i < coords.length; i++) {
+            double dLat = lat - coords[i][0];
+            double dLon = lon - coords[i][1];
+            double distSq = dLat * dLat + dLon * dLon;
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq;
+                bestIdx = i;
+            }
+        }
+        return bestIdx >= 0 ? codes[bestIdx] : null;
     }
 
     private static JSONObject httpGetJson(String urlStr) throws Exception {
