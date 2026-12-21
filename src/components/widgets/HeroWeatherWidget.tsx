@@ -1,0 +1,191 @@
+import React, { useEffect, useState } from 'react';
+import { motion } from 'framer-motion';
+import { CloudRain, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
+import type { FusedWeatherResponse } from '../../types/weather';
+import { AnimatedNumber } from '../motion/AnimatedNumber';
+import { AtmosphericCanvas } from '../motion/AtmosphericCanvas';
+import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
+import { WeatherGlyph } from '../motion/WeatherGlyph';
+import { describeWmoCode, formatCityClock } from '../../lib/weatherUtils';
+import { EASE_BACK_OUT, EASE_OUT_EXPO, type MotionFeelId } from '../../lib/motionPresets';
+
+interface HeroWeatherWidgetProps {
+  data: FusedWeatherResponse;
+  tempUnit: 'C' | 'F';
+  motionFeel: MotionFeelId;
+  spanClass?: string;
+  onExpand?: () => void;
+  onJumpToAlertHour?: () => void;
+}
+
+export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
+  data,
+  tempUnit,
+  motionFeel,
+  spanClass = 'md:col-span-2 lg:col-span-2',
+  onExpand,
+  onJumpToAlertHour,
+}) => {
+  const [clock, setClock] = useState(() => formatCityClock(data.location.utcOffsetSeconds));
+
+  useEffect(() => {
+    setClock(formatCityClock(data.location.utcOffsetSeconds));
+    const timer = setInterval(() => {
+      setClock(formatCityClock(data.location.utcOffsetSeconds));
+    }, 15_000);
+    return () => clearInterval(timer);
+  }, [data.location.utcOffsetSeconds]);
+
+  const convert = (c: number) => (tempUnit === 'F' ? (c * 9) / 5 + 32 : c);
+  const wmo = describeWmoCode(data.current.weatherCode);
+  const today = data.daily[0];
+  const alert = data.nextRainAlert;
+
+  const isWillRain = alert.verdict === 'WILL_RAIN';
+  const isWatch = alert.verdict === 'RAIN_WATCH';
+
+  return (
+    <InteractiveWidgetCard
+      motionFeel={motionFeel}
+      spanClass={spanClass}
+      active
+      layoutId="widget-hero"
+      onExpand={onExpand}
+      testId="hero-weather-widget"
+      className="min-h-[300px] p-0"
+    >
+      <AtmosphericCanvas weatherCode={data.current.weatherCode} isDay={data.current.isDay} />
+
+      <div className="relative z-10 flex h-full flex-col justify-between p-6">
+        {/* Header Row */}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-[var(--accent-warm)]">
+              <MapPin className="h-3.5 w-3.5" />
+              <span className="text-xs font-semibold uppercase tracking-[0.16em]">
+                {data.location.country}
+              </span>
+              <span className="text-[var(--text-muted)]">·</span>
+              <span className="font-mono-num text-xs text-[var(--text-secondary)]">{clock}</span>
+            </div>
+            <h1 className="font-display mt-1 text-2xl font-bold tracking-tight text-[var(--text-primary)] sm:text-3xl">
+              {data.location.name}
+            </h1>
+            <p className="mt-0.5 text-sm font-medium text-[var(--text-secondary)]">
+              {wmo.label}
+              {data.location.admin1 ? ` · ${data.location.admin1}` : ''}
+            </p>
+          </div>
+
+          <motion.div
+            initial={{ scale: 0.9, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            transition={{ duration: 0.45, ease: EASE_BACK_OUT }}
+            className="flex items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[#1B050C]/70 px-3 py-1.5 backdrop-blur-md"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-[var(--ok-mint)]" />
+            <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+              {data.backtest.activeSourcesCount} Sources
+            </span>
+            <span className="h-1 w-1 rounded-full bg-[var(--accent-warm)]" />
+            <span className="font-mono-num text-[11px] font-semibold text-[var(--ok-mint)]">
+              {data.backtest.overallAccuracyPct.toFixed(1)}% acc
+            </span>
+          </motion.div>
+        </div>
+
+        {/* Center Temperature Showcase */}
+        <div className="my-4 flex items-center justify-between gap-4">
+          <div className="flex items-end gap-3">
+            <AnimatedNumber
+              value={convert(data.current.tempC)}
+              decimals={0}
+              suffix="°"
+              className="font-display bg-gradient-to-b from-[#FFF7F3] via-[#FFE2D6] to-[#F3A68E] bg-clip-text text-[72px] font-semibold leading-none tracking-tighter text-transparent sm:text-[84px]"
+            />
+            <div className="mb-2 space-y-1">
+              <div className="inline-flex items-center gap-1 rounded-full bg-[#1C060D]/55 px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                <span>Feels</span>
+                <AnimatedNumber
+                  value={convert(data.current.feelsLikeC)}
+                  suffix="°"
+                  className="font-semibold text-[var(--text-primary)]"
+                />
+              </div>
+              {today && (
+                <div className="flex items-center gap-2 pl-1 text-xs font-medium text-[var(--text-secondary)]">
+                  <span>H: {Math.round(convert(today.tempMaxC))}°</span>
+                  <span className="text-[var(--text-muted)]">·</span>
+                  <span>L: {Math.round(convert(today.tempMinC))}°</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <motion.div
+            className="float-slow hidden sm:flex h-20 w-20 items-center justify-center rounded-3xl border border-[var(--border-subtle)] bg-[#20070E]/55 backdrop-blur-md"
+            whileHover={{ scale: 1.06, rotate: 4 }}
+            transition={{ duration: 0.25, ease: EASE_OUT_EXPO }}
+          >
+            <WeatherGlyph code={data.current.weatherCode} size={56} />
+          </motion.div>
+        </div>
+
+        {/* Pinpoint Rain Verdict Banner */}
+        <motion.button
+          type="button"
+          onClick={onJumpToAlertHour}
+          whileHover={{ scale: 1.012, y: -1 }}
+          whileTap={{ scale: 0.985 }}
+          transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
+          className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left backdrop-blur-md cursor-pointer ${
+            isWillRain
+              ? 'border-[#7CE8FF]/45 bg-[#0E2633]/60'
+              : isWatch
+                ? 'border-[#FBBF24]/40 bg-[#2C1F08]/55'
+                : 'border-[var(--border-subtle)] bg-[#1A050C]/60'
+          }`}
+        >
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="relative flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-black/25">
+              {isWillRain && (
+                <span className="radar-ping absolute inset-0 rounded-xl bg-[#7CE8FF]/30" />
+              )}
+              {isWillRain ? (
+                <CloudRain className="h-4.5 w-4.5 text-[var(--rain-ice)]" />
+              ) : isWatch ? (
+                <Eye className="h-4.5 w-4.5 text-[var(--watch-amber)]" />
+              ) : (
+                <SunMedium className="h-4.5 w-4.5 text-[var(--accent-warm)]" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`text-xs font-bold uppercase tracking-[0.12em] ${
+                    isWillRain
+                      ? 'text-[var(--rain-ice)]'
+                      : isWatch
+                        ? 'text-[var(--watch-amber)]'
+                        : 'text-[var(--ok-mint)]'
+                  }`}
+                >
+                  {alert.headline}
+                </span>
+                <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]">
+                  <Sparkles className="h-2.5 w-2.5" />
+                  {data.backtest.ensembleMemberCount > 0 ? `${data.backtest.ensembleMemberCount}-EPS` : 'Multi-Model'}
+                </span>
+              </div>
+              <p className="truncate text-xs text-[var(--text-secondary)]">{alert.subline}</p>
+            </div>
+          </div>
+
+          <span className="shrink-0 rounded-xl bg-white/10 px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-primary)]">
+            Inspect
+          </span>
+        </motion.button>
+      </div>
+    </InteractiveWidgetCard>
+  );
+};

@@ -1,0 +1,823 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import {
+  Activity,
+  LayoutGrid,
+  Loader2,
+  MapPin,
+  Navigation,
+  Palette,
+  RefreshCw,
+  Search,
+  Smartphone,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import {
+  detectIpLocationClient,
+  getFusedWeather,
+  reverseGeocodeClient,
+  searchCitiesClient,
+} from './lib/weatherService';
+import { MobileDownloadModal } from './components/widgets/MobileDownloadModal';
+import type {
+  DailyConsensusPoint,
+  FusedWeatherResponse,
+  GeocodeResult,
+  HourlyConsensusPoint,
+} from './types/weather';
+import {
+  EASE_IN_ACCEL,
+  EASE_IN_OUT_QUINT,
+  EASE_OUT_EXPO,
+  MAROON_THEMES,
+  TACTILE_SPRING,
+  type MaroonThemeId,
+  type MotionFeelId,
+} from './lib/motionPresets';
+import { HeroWeatherWidget } from './components/widgets/HeroWeatherWidget';
+import { PinpointRainClockWidget } from './components/widgets/PinpointRainClockWidget';
+import { SevenDayForecastWidget } from './components/widgets/SevenDayForecastWidget';
+import { SourceConsensusAuditWidget } from './components/widgets/SourceConsensusAuditWidget';
+import { LiveRadarWidget } from './components/widgets/LiveRadarWidget';
+import { WindCompassWidget } from './components/widgets/WindCompassWidget';
+import { AirQualityUvWidget } from './components/widgets/AirQualityUvWidget';
+import { AtmosphereMetricsWidget } from './components/widgets/AtmosphereMetricsWidget';
+import { SunHorizonWidget } from './components/widgets/SunHorizonWidget';
+import {
+  StandaloneWidgetCard,
+  WidgetStudioShowcase,
+  type StandaloneWidgetKind,
+} from './components/widgets/WidgetStudioShowcase';
+import { FullSourceAuditPanel } from './components/widgets/FullSourceAuditPanel';
+
+type ActiveTab = 'dashboard' | 'studio' | 'audit';
+type ExpandedWidgetId =
+  | null
+  | 'hero'
+  | 'rainClock'
+  | 'sevenDay'
+  | 'audit'
+  | 'radar'
+  | 'wind'
+  | 'aqi'
+  | 'atmo'
+  | 'sun';
+
+const PRESET_CITIES: GeocodeResult[] = [
+  { name: 'Jakarta', admin1: 'Jakarta', country: 'Indonesia', latitude: -6.2088, longitude: 106.8456 },
+  { name: 'Tokyo', admin1: 'Tokyo', country: 'Japan', latitude: 35.6762, longitude: 139.6503 },
+  { name: 'London', admin1: 'England', country: 'United Kingdom', latitude: 51.5074, longitude: -0.1278 },
+  { name: 'New York', admin1: 'New York', country: 'United States', latitude: 40.7128, longitude: -74.006 },
+  { name: 'Zurich', admin1: 'Zurich', country: 'Switzerland', latitude: 47.3769, longitude: 8.5417 },
+];
+
+const DEFAULT_VISIBLE_WIDGETS: Record<string, boolean> = {
+  hero: true,
+  rainClock: true,
+  sevenDay: true,
+  audit: true,
+  radar: true,
+  wind: true,
+  aqi: true,
+  atmo: true,
+  sun: true,
+};
+
+function readInitialQueryParams() {
+  if (typeof window === 'undefined') {
+    return { widget: null as StandaloneWidgetKind | null, lat: null, lon: null, name: null, country: null, theme: null };
+  }
+  const sp = new URLSearchParams(window.location.search);
+  const w = sp.get('widget');
+  const validWidget: StandaloneWidgetKind | null =
+    w === 'square' || w === 'rain-pill' || w === 'duo' || w === 'week' ? w : null;
+  const latRaw = sp.get('lat');
+  const lonRaw = sp.get('lon');
+  const themeRaw = sp.get('theme');
+  const validTheme: MaroonThemeId | null =
+    themeRaw === 'royal' || themeRaw === 'obsidian' || themeRaw === 'bordeaux' ? themeRaw : null;
+
+  return {
+    widget: validWidget,
+    lat: latRaw != null && Number.isFinite(Number(latRaw)) ? Number(latRaw) : null,
+    lon: lonRaw != null && Number.isFinite(Number(lonRaw)) ? Number(lonRaw) : null,
+    name: sp.get('name'),
+    country: sp.get('country'),
+    theme: validTheme,
+  };
+}
+
+export default function App() {
+  const initialParams = useMemo(() => readInitialQueryParams(), []);
+
+  const [themeId, setThemeId] = useState<MaroonThemeId>(() => {
+    if (initialParams.theme) return initialParams.theme;
+    const saved = localStorage.getItem('crimson-theme');
+    return saved === 'obsidian' || saved === 'bordeaux' ? saved : 'royal';
+  });
+  const [motionFeel, setMotionFeel] = useState<MotionFeelId>(() => {
+    const saved = localStorage.getItem('crimson-motion');
+    return saved === 'spring' || saved === 'ease-in-out' || saved === 'back-out' ? saved : 'ease-out';
+  });
+  const [tempUnit, setTempUnit] = useState<'C' | 'F'>(() =>
+    localStorage.getItem('crimson-unit') === 'F' ? 'F' : 'C'
+  );
+  const [windUnit, setWindUnit] = useState<'kmh' | 'mph'>(() =>
+    localStorage.getItem('crimson-wind') === 'mph' ? 'mph' : 'kmh'
+  );
+  const [visibleWidgets, setVisibleWidgets] = useState<Record<string, boolean>>(() => {
+    try {
+      const saved = localStorage.getItem('crimson-visible-widgets');
+      return saved ? { ...DEFAULT_VISIBLE_WIDGETS, ...JSON.parse(saved) } : DEFAULT_VISIBLE_WIDGETS;
+    } catch {
+      return DEFAULT_VISIBLE_WIDGETS;
+    }
+  });
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
+  const [weather, setWeather] = useState<FusedWeatherResponse | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [selectedCity, setSelectedCity] = useState<GeocodeResult>(() => {
+    if (initialParams.lat != null && initialParams.lon != null) {
+      return {
+        name: initialParams.name || 'Location',
+        country: initialParams.country || '',
+        latitude: initialParams.lat,
+        longitude: initialParams.lon,
+      };
+    }
+    return PRESET_CITIES[0];
+  });
+
+  const [selectedDate, setSelectedDate] = useState<string>('');
+  const [selectedEpochMs, setSelectedEpochMs] = useState<number>(0);
+  const [expandedWidget, setExpandedWidget] = useState<ExpandedWidgetId>(null);
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [installPromptEvent, setInstallPromptEvent] = useState<
+    (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }) | null
+  >(null);
+
+  useEffect(() => {
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(
+        e as Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }
+      );
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+  }, []);
+
+  // Search state
+  const [query, setQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<GeocodeResult[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-maroon-theme', themeId);
+    localStorage.setItem('crimson-theme', themeId);
+  }, [themeId]);
+
+  useEffect(() => {
+    if (initialParams.widget) {
+      document.body.classList.add('widget-popout-mode');
+    } else {
+      document.body.classList.remove('widget-popout-mode');
+    }
+  }, [initialParams.widget]);
+
+  useEffect(() => {
+    localStorage.setItem('crimson-motion', motionFeel);
+  }, [motionFeel]);
+
+  useEffect(() => {
+    localStorage.setItem('crimson-unit', tempUnit);
+  }, [tempUnit]);
+
+  useEffect(() => {
+    localStorage.setItem('crimson-wind', windUnit);
+  }, [windUnit]);
+
+  useEffect(() => {
+    localStorage.setItem('crimson-visible-widgets', JSON.stringify(visibleWidgets));
+  }, [visibleWidgets]);
+
+  const fetchWeather = useCallback(async (city: GeocodeResult, forceRefresh = false) => {
+    if (forceRefresh) setRefreshing(true);
+    else setLoading(true);
+    setError(null);
+    try {
+      const data = await getFusedWeather(city, forceRefresh);
+      setWeather(data);
+
+      const defaultDate = data.nextRainAlert.targetDateKey || data.daily[0]?.date || '';
+      setSelectedDate(defaultDate);
+
+      if (data.nextRainAlert.targetEpochMs) {
+        setSelectedEpochMs(data.nextRainAlert.targetEpochMs);
+      } else {
+        const seventeen = data.hourly.find((h) => h.dateKey === defaultDate && h.hourLabel === '17:00');
+        setSelectedEpochMs(seventeen?.epochMs ?? data.hourly[0]?.epochMs ?? 0);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to load multi-source forecast');
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, []);
+
+  // Auto-detect approximate location via IP once on normal dashboard load
+  useEffect(() => {
+    let active = true;
+    const bootstrap = async () => {
+      if (initialParams.lat != null && initialParams.lon != null) {
+        await fetchWeather(selectedCity);
+        return;
+      }
+      const detected = await detectIpLocationClient();
+      if (active) {
+        setSelectedCity(detected);
+        await fetchWeather(detected);
+      }
+    };
+    bootstrap();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Auto-refresh every 10 min for standalone floating widget popout
+  useEffect(() => {
+    if (!initialParams.widget) return;
+    const id = setInterval(() => fetchWeather(selectedCity, false), 10 * 60_000);
+    return () => clearInterval(id);
+  }, [initialParams.widget, selectedCity, fetchWeather]);
+
+  // Debounced city search
+  useEffect(() => {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      setSearchResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      setSearching(true);
+      const results = await searchCitiesClient(trimmed);
+      setSearchResults(results);
+      setSearching(false);
+    }, 280);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  // Close search dropdown on outside click & Escape key for modal
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExpandedWidget(null);
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
+  const handleChooseCity = (city: GeocodeResult) => {
+    setSelectedCity(city);
+    setQuery('');
+    setSearchOpen(false);
+    fetchWeather(city, false);
+  };
+
+  const handleUseMyLocation = () => {
+    if (!navigator.geolocation) {
+      detectIpLocationClient().then((d) => handleChooseCity(d));
+      return;
+    }
+    setRefreshing(true);
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        const loc = await reverseGeocodeClient(pos.coords.latitude, pos.coords.longitude);
+        handleChooseCity(loc);
+      },
+      async () => {
+        const loc = await detectIpLocationClient();
+        handleChooseCity(loc);
+      },
+      { timeout: 6000 }
+    );
+  };
+
+  const handleSelectDay = (day: DailyConsensusPoint) => {
+    setSelectedDate(day.date);
+    setSelectedEpochMs(day.peakRainEpochMs);
+  };
+
+  const handleSelectHour = (pt: HourlyConsensusPoint) => {
+    setSelectedDate(pt.dateKey);
+    setSelectedEpochMs(pt.epochMs);
+  };
+
+  const handleJumpToAlertHour = () => {
+    if (!weather) return;
+    if (weather.nextRainAlert.targetDateKey && weather.nextRainAlert.targetEpochMs) {
+      setSelectedDate(weather.nextRainAlert.targetDateKey);
+      setSelectedEpochMs(weather.nextRainAlert.targetEpochMs);
+    }
+    setExpandedWidget('rainClock');
+  };
+
+  const cycleTheme = () => {
+    const idx = MAROON_THEMES.findIndex((t) => t.id === themeId);
+    setThemeId(MAROON_THEMES[(idx + 1) % MAROON_THEMES.length].id);
+  };
+
+  const toggleWidgetVisibility = (id: string) => {
+    setVisibleWidgets((prev) => ({ ...prev, [id]: prev[id] === false }));
+  };
+
+  // Standalone Floating Mini-Widget Popout Route (?widget=square|rain-pill|duo|week)
+  if (initialParams.widget) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#0D0407] p-4">
+        {weather ? (
+          <StandaloneWidgetCard
+            kind={initialParams.widget}
+            data={weather}
+            tempUnit={tempUnit}
+            motionFeel={motionFeel}
+          />
+        ) : (
+          <div className="maroon-glass flex items-center gap-3 rounded-3xl px-6 py-4 text-sm text-[var(--text-secondary)]">
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-warm)]" />
+            Fusing 15 weather sources…
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="bg-grain relative min-h-screen pb-14">
+      <div className="relative z-10 mx-auto flex max-w-[1380px] flex-col gap-5 px-4 pt-4 sm:px-6 lg:px-8">
+        {/* Top Floating Maroon-Glass Command Bar */}
+        <motion.header
+          initial={{ opacity: 0, y: -14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
+          className="maroon-glass sticky top-3 z-40 flex flex-col gap-3 rounded-[26px] p-3 lg:flex-row lg:items-center lg:justify-between"
+        >
+          {/* Brand + Search */}
+          <div className="flex flex-1 flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2.5 pl-1 pr-2">
+              <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-gradient-to-br from-[#D9385A] via-[#800020] to-[#3B0614] shadow-[0_6px_18px_rgba(217,56,90,0.45)]">
+                <Sparkles className="h-4.5 w-4.5 text-[#FFF3EE]" />
+              </div>
+              <div className="hidden sm:block leading-tight">
+                <div className="font-display text-sm font-bold tracking-tight text-[var(--text-primary)]">
+                  Crimson Atmos
+                </div>
+                <div className="text-[10px] font-medium text-[var(--accent-warm)]">
+                  15-Source Precision
+                </div>
+              </div>
+            </div>
+
+            {/* Instant Search Box */}
+            <div ref={searchBoxRef} className="relative flex-1 min-w-[200px] max-w-[360px]">
+              <div className="flex items-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[#14040A]/75 px-3 py-2 focus-within:border-[var(--border-strong)] transition-colors">
+                <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+                <input
+                  type="text"
+                  value={query}
+                  onFocus={() => setSearchOpen(true)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    setSearchOpen(true);
+                  }}
+                  placeholder="Search any city worldwide…"
+                  className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                />
+                {searching && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-warm)]" />}
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery('')}
+                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <AnimatePresence>
+                {searchOpen && (searchResults.length > 0 || query.trim().length < 2) && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                    transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
+                    className="maroon-glass absolute inset-x-0 top-11 z-50 overflow-hidden rounded-2xl p-1.5 shadow-2xl"
+                  >
+                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                      {query.trim().length < 2 ? 'Global Reference Cities' : 'Search Results'}
+                    </div>
+                    {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
+                      <button
+                        key={`${city.name}-${city.latitude}-${city.longitude}`}
+                        type="button"
+                        onClick={() => handleChooseCity(city)}
+                        className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--maroon-primary)]/55 cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--accent-warm)]" />
+                          <span className="truncate font-semibold text-[var(--text-primary)]">
+                            {city.name}
+                          </span>
+                        </span>
+                        <span className="truncate text-[10px] text-[var(--text-secondary)]">
+                          {city.admin1 ? `${city.admin1}, ` : ''}
+                          {city.country}
+                        </span>
+                      </button>
+                    ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.04 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={handleUseMyLocation}
+              className="maroon-chip inline-flex items-center gap-1.5 rounded-2xl px-3 py-2 text-[11px] font-semibold text-[var(--text-primary)] cursor-pointer"
+              title="Use My Location"
+            >
+              <Navigation className="h-3.5 w-3.5 text-[var(--accent-warm)]" />
+              <span className="hidden sm:inline">My Location</span>
+            </motion.button>
+          </div>
+
+          {/* Navigation Tabs & Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <nav className="relative flex items-center rounded-2xl border border-[var(--border-subtle)] bg-[#14040A]/75 p-1">
+              {(
+                [
+                  { id: 'dashboard' as const, label: 'Bento', icon: LayoutGrid },
+                  { id: 'studio' as const, label: 'Widgets & Motion', icon: Sparkles },
+                  { id: 'audit' as const, label: '15-Source Audit', icon: Activity },
+                ]
+              ).map(({ id, label, icon: Icon }) => {
+                const active = activeTab === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setActiveTab(id)}
+                    className={`relative z-10 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
+                      active ? 'text-[#FFF3EE]' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="main-nav-pill"
+                        transition={{ duration: 0.3, ease: EASE_IN_OUT_QUINT }}
+                        className="absolute inset-0 -z-10 rounded-xl bg-gradient-to-r from-[var(--maroon-primary)] to-[#A8193B] shadow-md"
+                      />
+                    )}
+                    <Icon className="h-3.5 w-3.5" />
+                    <span>{label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
+            <div className="flex items-center gap-1.5">
+              {/* Unit Toggle */}
+              <button
+                type="button"
+                onClick={() => setTempUnit((u) => (u === 'C' ? 'F' : 'C'))}
+                className="maroon-chip rounded-xl px-2.5 py-2 font-mono-num text-[11px] font-bold text-[var(--text-primary)] cursor-pointer"
+                title="Toggle Celsius / Fahrenheit"
+              >
+                °{tempUnit}
+              </button>
+              <button
+                type="button"
+                onClick={() => setWindUnit((u) => (u === 'kmh' ? 'mph' : 'kmh'))}
+                className="maroon-chip rounded-xl px-2.5 py-2 font-mono-num text-[10px] font-semibold text-[var(--text-secondary)] cursor-pointer"
+                title="Toggle km/h or mph"
+              >
+                {windUnit === 'mph' ? 'mph' : 'km/h'}
+              </button>
+
+              {/* Maroon Palette Cycler */}
+              <button
+                type="button"
+                onClick={cycleTheme}
+                className="maroon-chip inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-semibold text-[var(--accent-warm)] cursor-pointer"
+                title="Cycle Maroon Palette"
+              >
+                <Palette className="h-3.5 w-3.5" />
+                <span className="hidden xl:inline">
+                  {MAROON_THEMES.find((t) => t.id === themeId)?.name}
+                </span>
+              </button>
+
+              {/* Get Phone App Button */}
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.04 }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => setDownloadModalOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-gradient-to-r from-[#D9385A] to-[#800020] px-3 py-2 text-[11px] font-bold text-[#FFF3EE] shadow-[0_6px_18px_rgba(217,56,90,0.35)] cursor-pointer"
+                title="Download Android APK or Install on iPhone"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Get Phone App</span>
+              </motion.button>
+
+              {/* Live Refresh */}
+              <button
+                type="button"
+                onClick={() => fetchWeather(selectedCity, true)}
+                className="maroon-chip flex h-8 w-8 items-center justify-center rounded-xl text-[var(--text-primary)] cursor-pointer"
+                title="Refresh all 15 open weather sources"
+                aria-label="Refresh weather"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-[var(--accent-warm)]' : ''}`} />
+              </button>
+            </div>
+          </div>
+        </motion.header>
+
+        {/* Quick Preset City Strip */}
+        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+          {PRESET_CITIES.map((city) => {
+            const active = selectedCity.name.toLowerCase() === city.name.toLowerCase();
+            return (
+              <button
+                key={city.name}
+                type="button"
+                onClick={() => handleChooseCity(city)}
+                className={`shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition-all cursor-pointer ${
+                  active
+                    ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)]/80 text-[#FFF3EE]'
+                    : 'border-[var(--border-subtle)] bg-[#19050B]/60 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {city.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Error Banner */}
+        {error && (
+          <div className="rounded-2xl border border-[#D9385A]/50 bg-[#3B0A17]/80 px-4 py-3 text-xs text-[#FFD6DF]">
+            {error} — retry refresh to reconnect open weather feeds.
+          </div>
+        )}
+
+        {/* Loading Skeleton */}
+        {loading && !weather && (
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+            <div className="maroon-skeleton h-[310px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[310px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[360px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[230px] rounded-[28px] md:col-span-2" />
+          </div>
+        )}
+
+        {/* Main Content Views */}
+        {weather && (
+          <AnimatePresence mode="wait">
+            {activeTab === 'dashboard' && (
+              <motion.main
+                key="tab-dashboard"
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.32, ease: EASE_OUT_EXPO }}
+                className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4"
+              >
+                {visibleWidgets.hero !== false && (
+                  <HeroWeatherWidget
+                    data={weather}
+                    tempUnit={tempUnit}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('hero')}
+                    onJumpToAlertHour={handleJumpToAlertHour}
+                  />
+                )}
+
+                {visibleWidgets.rainClock !== false && (
+                  <PinpointRainClockWidget
+                    data={weather}
+                    selectedDate={selectedDate || weather.daily[0]?.date}
+                    selectedEpochMs={selectedEpochMs}
+                    onSelectHour={handleSelectHour}
+                    tempUnit={tempUnit}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('rainClock')}
+                  />
+                )}
+
+                {visibleWidgets.sevenDay !== false && (
+                  <SevenDayForecastWidget
+                    data={weather}
+                    selectedDate={selectedDate || weather.daily[0]?.date}
+                    onSelectDay={handleSelectDay}
+                    tempUnit={tempUnit}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('sevenDay')}
+                  />
+                )}
+
+                {visibleWidgets.radar !== false && (
+                  <LiveRadarWidget
+                    data={weather}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('radar')}
+                  />
+                )}
+
+                {visibleWidgets.audit !== false && (
+                  <SourceConsensusAuditWidget
+                    data={weather}
+                    motionFeel={motionFeel}
+                    spanClass="md:col-span-2 lg:col-span-2"
+                    onExpand={() => setExpandedWidget('audit')}
+                    onOpenAuditTab={() => setActiveTab('audit')}
+                  />
+                )}
+
+                {visibleWidgets.wind !== false && (
+                  <WindCompassWidget
+                    data={weather}
+                    windUnit={windUnit}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('wind')}
+                  />
+                )}
+
+                {visibleWidgets.aqi !== false && (
+                  <AirQualityUvWidget
+                    data={weather}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('aqi')}
+                  />
+                )}
+
+                {visibleWidgets.atmo !== false && (
+                  <AtmosphereMetricsWidget
+                    data={weather}
+                    tempUnit={tempUnit}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('atmo')}
+                  />
+                )}
+
+                {visibleWidgets.sun !== false && (
+                  <SunHorizonWidget
+                    data={weather}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('sun')}
+                  />
+                )}
+              </motion.main>
+            )}
+
+            {activeTab === 'studio' && (
+              <WidgetStudioShowcase
+                key="tab-studio"
+                data={weather}
+                tempUnit={tempUnit}
+                themeId={themeId}
+                onChangeTheme={setThemeId}
+                motionFeel={motionFeel}
+                onChangeMotionFeel={setMotionFeel}
+                visibleWidgets={visibleWidgets}
+                onToggleWidget={toggleWidgetVisibility}
+              />
+            )}
+
+            {activeTab === 'audit' && (
+              <FullSourceAuditPanel key="tab-audit" data={weather} tempUnit={tempUnit} />
+            )}
+          </AnimatePresence>
+        )}
+
+        {/* Footer Attribution */}
+        <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
+          <span>
+            Open-source fusion: ECMWF IFS/AIFS, NOAA GFS, DWD ICON, UKMO, JMA, GEM, Météo-France, CMA GRAPES, MET Norway, 7Timer!, 122-Member EPS, RainViewer & ERA5.
+          </span>
+          <span className="font-mono-num">
+            {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
+          </span>
+        </footer>
+      </div>
+
+      {/* Shared-Element Expanded Widget Modal */}
+      <AnimatePresence>
+        {expandedWidget && weather && (
+          <motion.div
+            key="modal-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.22, ease: EASE_IN_ACCEL }}
+            onClick={() => setExpandedWidget(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-md"
+          >
+            <motion.div
+              key="modal-body"
+              initial={{ opacity: 0, scale: 0.94, y: 18 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 12 }}
+              transition={TACTILE_SPRING}
+              onClick={(e) => e.stopPropagation()}
+              className="relative max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-[32px] border border-[var(--border-strong)] bg-[#14040A]/95 p-4 shadow-2xl"
+            >
+              <button
+                type="button"
+                onClick={() => setExpandedWidget(null)}
+                aria-label="Close expanded widget"
+                className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[#250812]/90 text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+
+              {expandedWidget === 'hero' && (
+                <HeroWeatherWidget data={weather} tempUnit={tempUnit} motionFeel={motionFeel} spanClass="" />
+              )}
+              {expandedWidget === 'rainClock' && (
+                <PinpointRainClockWidget
+                  data={weather}
+                  selectedDate={selectedDate || weather.daily[0]?.date}
+                  selectedEpochMs={selectedEpochMs}
+                  onSelectHour={handleSelectHour}
+                  tempUnit={tempUnit}
+                  motionFeel={motionFeel}
+                  spanClass=""
+                />
+              )}
+              {expandedWidget === 'sevenDay' && (
+                <SevenDayForecastWidget
+                  data={weather}
+                  selectedDate={selectedDate || weather.daily[0]?.date}
+                  onSelectDay={handleSelectDay}
+                  tempUnit={tempUnit}
+                  motionFeel={motionFeel}
+                  spanClass=""
+                />
+              )}
+              {expandedWidget === 'audit' && (
+                <FullSourceAuditPanel data={weather} tempUnit={tempUnit} />
+              )}
+              {expandedWidget === 'radar' && (
+                <LiveRadarWidget data={weather} motionFeel={motionFeel} spanClass="" heightClass="h-[360px]" />
+              )}
+              {expandedWidget === 'wind' && (
+                <WindCompassWidget data={weather} windUnit={windUnit} motionFeel={motionFeel} spanClass="" />
+              )}
+              {expandedWidget === 'aqi' && (
+                <AirQualityUvWidget data={weather} motionFeel={motionFeel} spanClass="" />
+              )}
+              {expandedWidget === 'atmo' && (
+                <AtmosphereMetricsWidget data={weather} tempUnit={tempUnit} motionFeel={motionFeel} spanClass="" />
+              )}
+              {expandedWidget === 'sun' && (
+                <SunHorizonWidget data={weather} motionFeel={motionFeel} spanClass="" />
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      <MobileDownloadModal
+        open={downloadModalOpen}
+        onClose={() => setDownloadModalOpen(false)}
+        installPromptEvent={installPromptEvent}
+        onClearInstallPrompt={() => setInstallPromptEvent(null)}
+      />
+    </div>
+  );
+}
