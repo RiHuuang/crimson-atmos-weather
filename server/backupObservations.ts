@@ -308,7 +308,7 @@ export async function fetchBmkgNowcastWarnings(
       if (kotkabClean && hay.toLowerCase().includes(kotkabClean)) return true;
       return false;
     })
-    .slice(0, 3);
+    .slice(0, 6);
 
   if (!matchingItems.length) return [];
 
@@ -454,12 +454,12 @@ export async function fetchNearestMetar(lat: number, lon: number): Promise<Metar
   }
 
   const nowMs = Date.now();
-  // Group latest observation per ICAO station within 45 km
+  // Group latest observation per ICAO station within 38 km
   const latestByStation = new Map<string, MetarObservation>();
   for (const r of records) {
     if (r.lat == null || r.lon == null) continue;
     const distKm = haversineKm(lat, lon, r.lat, r.lon);
-    if (distKm > 45) continue;
+    if (distKm > 38) continue;
     const parsed = parseMetarObservation(r, distKm, nowMs);
     if (!parsed) continue;
     const existing = latestByStation.get(parsed.icaoId);
@@ -471,8 +471,17 @@ export async function fetchNearestMetar(lat: number, lon: number): Promise<Metar
   const candidates = Array.from(latestByStation.values());
   if (!candidates.length) return null;
 
-  // Prefer nearest fresh station (if within 5 km tie, prefer fresher observation)
+  // Prefer active weather within 28 km over a dry station so nearby storms are not hidden
+  const sevRank = (o: MetarObservation) => {
+    if (o.distanceKm <= 28 && o.status === 'raining_now') return 0;
+    if (o.distanceKm <= 28 && o.status === 'storm_vicinity') return 1;
+    if (o.status === 'raining_now') return 2;
+    if (o.status === 'storm_vicinity') return 3;
+    return 4;
+  };
   candidates.sort((a, b) => {
+    const sr = sevRank(a) - sevRank(b);
+    if (sr !== 0) return sr;
     const distDiff = a.distanceKm - b.distanceKm;
     if (Math.abs(distDiff) > 5) return distDiff;
     return a.ageMinutes - b.ageMinutes;

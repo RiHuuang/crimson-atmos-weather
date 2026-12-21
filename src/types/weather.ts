@@ -20,7 +20,8 @@ export type WeatherSourceId =
   | 'rainviewer_radar'
   | 'spatial_ring'
   | 'bmkg_nowcast_cap'
-  | 'aviation_metar';
+  | 'aviation_metar'
+  | 'upper_air_steering';
 
 export type RainVerdict = 'WILL_RAIN' | 'LIKELY_RAIN' | 'RAIN_WATCH' | 'DRY';
 
@@ -49,10 +50,31 @@ export interface RadarNowcastTelemetry {
   coverageActive: boolean;
   overheadDbz: number;
   approachingDbz1h: number;
+  nearestUpwindKm: number | null;
+  steeringSpeedKmh: number;
+  steeringFromDeg: number;
+  rainEtaMinutes: number | null;
   echoTrend: 'intensifying' | 'steady' | 'clearing' | 'dry' | 'unavailable';
   verdict: RadarNowcastVerdict;
   summary: string;
   sampledAt: string | null;
+}
+
+export interface AtmosphericKinematics {
+  cloudSpeedKmh: number;
+  cloudFromDeg: number;
+  cloudToDeg: number;
+  cloudVectorLabel: string;
+  steeringLayerSource: '700_850hpa' | 'surface_fallback';
+  airConvergence1e5: number;
+  airMotionState: 'converging_rising' | 'neutral' | 'diverging_sinking';
+  cloudBaseLclM: number;
+  rh850Pct: number | null;
+  rh700Pct: number | null;
+  lapseRate850To700C: number | null;
+  upwindAdvectionSignal: number;
+  rainEtaMinutes: number | null;
+  mathSummary: string;
 }
 
 export interface MetarObservation {
@@ -128,6 +150,7 @@ export interface HourlyConsensusPoint {
   precipP50Mm: number;
   precipP90Mm: number;
   consensusRainProb: number;
+  vicinityRainProb: number;
   ensembleRainProb: number | null;
   rainVerdict: RainVerdict;
   regime: RainRegime;
@@ -135,6 +158,7 @@ export interface HourlyConsensusPoint {
   radarVerdict: RadarNowcastVerdict | null;
   spatialMaxMm: number;
   spatialWetPoints: number;
+  kinematics: AtmosphericKinematics;
   judgementScore: number;
   judgementGates: JudgementGate[];
   judgementReason: string;

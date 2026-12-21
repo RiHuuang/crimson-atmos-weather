@@ -189,6 +189,7 @@ interface FrameSample {
   near15kmMeanDbz: number;
   upwindMaxDbz: number;
   upwindWetFrac: number;
+  nearestUpwindKm: number | null;
   corridorMaxDbz: number;
   corridorWetFrac: number;
 }
@@ -226,6 +227,7 @@ function analyzeTileFrame(
   let upwindMax = 0;
   let upwindWet = 0;
   let upwindCount = 0;
+  let nearestUpwindDistPx = Infinity;
 
   let corridorMax = 0;
   let corridorWet = 0;
@@ -271,23 +273,40 @@ function analyzeTileFrame(
         if (dot >= 0.64) {
           upwindCount++;
           if (dbz > upwindMax) upwindMax = dbz;
-          if (dbz >= 22) upwindWet++;
+          if (dbz >= 22) {
+            upwindWet++;
+            if (dist < nearestUpwindDistPx) nearestUpwindDistPx = dist;
+          }
         }
       }
     }
   }
 
   return {
-    tileHasAnyEcho: nonZeroTilePixels >= 4,
+    tileHasAnyEcho: nonZeroTilePixels >= 10,
     overheadMaxDbz: overheadMax,
     overheadMeanDbz: overheadCount > 0 ? overheadSum / overheadCount : 0,
     overheadWetFrac: overheadCount > 0 ? overheadWet / overheadCount : 0,
     near15kmMeanDbz: nearCount > 0 ? nearSum / nearCount : 0,
     upwindMaxDbz: upwindMax,
     upwindWetFrac: upwindCount > 0 ? upwindWet / upwindCount : 0,
+    nearestUpwindKm: Number.isFinite(nearestUpwindDistPx)
+      ? Number((nearestUpwindDistPx * kmPerPx).toFixed(1))
+      : null,
     corridorMaxDbz: corridorMax,
     corridorWetFrac: corridorCount > 0 ? corridorWet / corridorCount : 0,
   };
+}
+
+export function computeRainEtaMinutes(
+  nearestUpwindKm: number | null,
+  steeringSpeedKmh: number,
+  overheadActive = false
+): number | null {
+  if (overheadActive) return 0;
+  if (nearestUpwindKm == null || !Number.isFinite(nearestUpwindKm)) return null;
+  if (nearestUpwindKm <= 6) return 0;
+  return Math.max(5, Math.round((60 * nearestUpwindKm) / Math.max(steeringSpeedKmh, 6)));
 }
 
 export function unavailableRadarTelemetry(): RadarNowcastTelemetry {
@@ -295,6 +314,10 @@ export function unavailableRadarTelemetry(): RadarNowcastTelemetry {
     coverageActive: false,
     overheadDbz: 0,
     approachingDbz1h: 0,
+    nearestUpwindKm: null,
+    steeringSpeedKmh: 0,
+    steeringFromDeg: 0,
+    rainEtaMinutes: null,
     echoTrend: 'unavailable',
     verdict: 'no_coverage',
     summary: 'Doppler radar tile telemetry unavailable',
@@ -306,7 +329,8 @@ export async function sampleLiveRadarNowcast(
   lat: number,
   lon: number,
   windDirFromDeg: number,
-  meta: RainViewerTileMeta | null
+  meta: RainViewerTileMeta | null,
+  steeringSpeedKmh = 18
 ): Promise<RadarNowcastTelemetry> {
   const past = meta?.radar?.past ?? [];
   const host = meta?.host ?? 'https://tilecache.rainviewer.com';
@@ -353,20 +377,29 @@ export async function sampleLiveRadarNowcast(
 
   let verdict: RadarNowcastVerdict = 'no_coverage';
   let summary = 'No active Doppler echoes in surrounding 300 km tile';
+  const overheadConfirmed = overheadDbz >= 22 && latest.overheadWetFrac >= 0.12;
+  const upwindKm = latest.nearestUpwindKm;
+  const rainEtaMinutes = computeRainEtaMinutes(
+    overheadConfirmed ? 0 : upwindDbz >= 24 && latest.upwindWetFrac >= 0.05 ? upwindKm : null,
+    steeringSpeedKmh,
+    overheadConfirmed
+  );
 
-  if (overheadDbz >= 22 && latest.overheadWetFrac >= 0.12) {
+  if (overheadConfirmed) {
     verdict = 'confirmed_overhead';
-    summary = `Live Doppler confirms active rain overhead (${overheadDbz} dBZ, ${echoTrend})`;
+    summary = `Live Doppler confirms active rain overhead (${overheadDbz} dBZ, ${echoTrend}) · ETA 0 min`;
   } else if (upwindDbz >= 24 && latest.upwindWetFrac >= 0.06) {
     verdict = 'approaching';
-    summary = `Live Doppler tracking ${Math.round(upwindDbz)} dBZ storm cell upwind (6–45 km inbound)`;
+    const etaPart = rainEtaMinutes != null ? ` · ETA ~${rainEtaMinutes} min` : '';
+    const distPart = upwindKm != null ? `${upwindKm.toFixed(0)} km` : '6–45 km';
+    summary = `Live Doppler tracking ${Math.round(upwindDbz)} dBZ storm ${distPart} upwind${etaPart}`;
   } else if (westJavaCorridor && corridorDbz >= 28 && latest.corridorWetFrac >= 0.05) {
     verdict = 'approaching';
     summary = `West Java corridor: ${Math.round(corridorDbz)} dBZ convective cell within 28 km (${echoTrend})`;
   } else if (coverageActive && overheadDbz < 18 && approachingDbz1h < 18) {
     verdict = 'dry_veto';
     summary = westJavaCorridor
-      ? 'West Java Doppler online — sky echo-free overhead & 45 km corridor'
+      ? 'West Java Doppler online — sky echo-free overhead & 45 km upwind'
       : 'Live Doppler radar online — sky echo-free overhead & 45 km upwind';
   } else if (coverageActive) {
     verdict = 'no_coverage';
@@ -378,6 +411,10 @@ export async function sampleLiveRadarNowcast(
     coverageActive,
     overheadDbz,
     approachingDbz1h,
+    nearestUpwindKm: upwindKm,
+    steeringSpeedKmh: Math.round(steeringSpeedKmh),
+    steeringFromDeg: Math.round((windDirFromDeg + 360) % 360),
+    rainEtaMinutes,
     echoTrend,
     verdict,
     summary,

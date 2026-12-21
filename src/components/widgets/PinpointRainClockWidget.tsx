@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   AlertTriangle,
@@ -7,6 +7,7 @@ import {
   CloudRain,
   Droplets,
   Eye,
+  HelpCircle,
   Radio,
   ShieldCheck,
   ShieldX,
@@ -60,6 +61,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
   const quickEighteen = dayHours.find((h) => h.hourLabel === '18:00');
   const radar = data.radarNowcast;
   const backupObs = data.backupObservations;
+  const [showDecoder, setShowDecoder] = useState(false);
 
   return (
     <InteractiveWidgetCard
@@ -129,13 +131,18 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                   </motion.span>
                 </div>
 
-                <div className="flex items-center gap-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-mono-num font-semibold text-[var(--accent-warm)]">
                     {formatTemp(activeHour.tempC, tempUnit, 0)}
                   </span>
-                  <span className="font-mono-num font-bold text-[var(--rain-ice)]">
-                    {activeHour.consensusRainProb}%
+                  <span className="rounded-full bg-[#7CE8FF]/15 px-2 py-0.5 font-mono-num font-bold text-[var(--rain-ice)]" title="Probability rain hits your exact street">
+                    Exact {activeHour.consensusRainProb}%
                   </span>
+                  {activeHour.vicinityRainProb >= 30 && (
+                    <span className="rounded-full border border-[#FF7A99]/35 bg-[#FF7A99]/10 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#FFB4C6]" title="Storm risk within ±11 km surrounding your pin">
+                      ±11km {activeHour.vicinityRainProb}%
+                    </span>
+                  )}
                   <span className="font-mono-num text-[var(--text-secondary)]">
                     ~{activeHour.precipMm.toFixed(1)} mm
                   </span>
@@ -175,26 +182,59 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                 ))}
               </div>
 
-              {/* Ensemble Spread & Physics Strip */}
+              {/* Ensemble Spread & Physics Strip + Inline Decoder Toggle */}
               <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10px] text-[var(--text-secondary)]">
                 <span>
                   Sharp 1h: <strong className="text-[var(--text-primary)]">{activeHour.sharpModelsAgreeing}/{activeHour.sharpModelsTotal}</strong>
                   {' · '}
-                  Regime: <strong className="capitalize text-[var(--accent-warm)]">{activeHour.regime}</strong>
+                  Clouds: <strong className="text-[var(--rain-ice)]">{activeHour.kinematics.cloudVectorLabel}</strong>
                   {(backupObs?.spatialRingActive || activeHour.spatialMaxMm > 0) && (
                     <>
                       {' · '}
-                      ±11 km Ring:{' '}
+                      ±11 km:{' '}
                       <strong className="font-mono-num text-[var(--rain-ice)]">
                         {activeHour.spatialWetPoints}/5 pts ({activeHour.spatialMaxMm.toFixed(1)} mm)
                       </strong>
                     </>
                   )}
                 </span>
-                <span className="font-mono-num text-[var(--text-muted)]">
-                  p25–p90: {activeHour.precipP25Mm.toFixed(1)}–{activeHour.precipP90Mm.toFixed(1)} mm · T-Td {activeHour.dewSpreadC.toFixed(1)}°
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono-num text-[var(--text-muted)]">
+                    p25–p90: {activeHour.precipP25Mm.toFixed(1)}–{activeHour.precipP90Mm.toFixed(1)} mm · LCL {activeHour.kinematics.cloudBaseLclM}m
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowDecoder((prev) => !prev)}
+                    className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-white/[0.05] px-2 py-0.5 text-[9.5px] font-semibold text-[var(--accent-warm)] hover:border-[var(--border-strong)] cursor-pointer"
+                  >
+                    <HelpCircle className="h-2.5 w-2.5" />
+                    {showDecoder ? 'Hide guide' : 'What does this mean?'}
+                  </button>
+                </div>
               </div>
+
+              {showDecoder && (
+                <div className="mt-2 grid grid-cols-1 gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/80 p-2.5 text-[10px] leading-snug text-[var(--text-secondary)] sm:grid-cols-2">
+                  <div>
+                    <strong className="text-[var(--rain-ice)]">Exact {activeHour.consensusRainProb}% vs ±11km {activeHour.vicinityRainProb}%:</strong>{' '}
+                    Exact = rain hits your pin. ±11km = storms nearby (e.g. neighboring town). Non-locked hours never exceed 72%.
+                  </div>
+                  <div>
+                    <strong className="text-[var(--accent-warm)]">p25 {activeHour.precipP25Mm.toFixed(1)} / p90 {activeHour.precipP90Mm.toFixed(1)} mm:</strong>{' '}
+                    {activeHour.precipP25Mm < 0.15
+                      ? 'Driest 25% of 206 runs are near 0 — dry gap still possible!'
+                      : 'Even driest 25% of 206 runs see rain — strong hit chance.'}
+                  </div>
+                  <div>
+                    <strong className="text-[var(--text-primary)]">LCL {activeHour.kinematics.cloudBaseLclM}m & C={activeHour.kinematics.airConvergence1e5 >= 0 ? '+' : ''}{activeHour.kinematics.airConvergence1e5.toFixed(1)}:</strong>{' '}
+                    Cloud bottom altitude & whether ground air is rising (+2 builds clouds) or sinking (−2 dries air).
+                  </div>
+                  <div>
+                    <strong className="text-[var(--text-primary)]">Sharp 1h {activeHour.sharpModelsAgreeing}/{activeHour.sharpModelsTotal}:</strong>{' '}
+                    Models with true 1-hour timing (no 3h/6h smeared blocks). Need most agreeing for locked WILL RAIN.
+                  </div>
+                </div>
+              )}
 
               {/* Per-Source Voting Chips */}
               <div className="mt-2 flex flex-wrap gap-1">

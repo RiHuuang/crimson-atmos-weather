@@ -48,6 +48,7 @@ import { WindCompassWidget } from './components/widgets/WindCompassWidget';
 import { AirQualityUvWidget } from './components/widgets/AirQualityUvWidget';
 import { AtmosphereMetricsWidget } from './components/widgets/AtmosphereMetricsWidget';
 import { SunHorizonWidget } from './components/widgets/SunHorizonWidget';
+import { CloudMotionPhysicsWidget } from './components/widgets/CloudMotionPhysicsWidget';
 import {
   StandaloneWidgetCard,
   WidgetStudioShowcase,
@@ -63,6 +64,7 @@ type ExpandedWidgetId =
   | 'sevenDay'
   | 'audit'
   | 'radar'
+  | 'physics'
   | 'wind'
   | 'aqi'
   | 'atmo'
@@ -76,6 +78,7 @@ const DEFAULT_VISIBLE_WIDGETS: Record<string, boolean> = {
   sevenDay: true,
   audit: true,
   radar: true,
+  physics: true,
   wind: true,
   aqi: true,
   atmo: true,
@@ -701,6 +704,15 @@ export default function App() {
                   />
                 )}
 
+                {visibleWidgets.physics !== false && (
+                  <CloudMotionPhysicsWidget
+                    data={weather}
+                    selectedEpochMs={selectedEpochMs}
+                    motionFeel={motionFeel}
+                    onExpand={() => setExpandedWidget('physics')}
+                  />
+                )}
+
                 {visibleWidgets.audit !== false && (
                   <SourceConsensusAuditWidget
                     data={weather}
@@ -845,6 +857,14 @@ export default function App() {
                     handleChooseCity(city);
                     setExpandedWidget(null);
                   }}
+                />
+              )}
+              {expandedWidget === 'physics' && (
+                <CloudMotionPhysicsWidget
+                  data={weather}
+                  selectedEpochMs={selectedEpochMs}
+                  motionFeel={motionFeel}
+                  spanClass=""
                 />
               )}
               {expandedWidget === 'wind' && (

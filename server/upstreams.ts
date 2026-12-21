@@ -329,6 +329,7 @@ export interface RawUpstreamBundle {
   rainViewer: RainViewerPayload | null;
   radarNowcast: RadarNowcastTelemetry;
   spatialRing: OpenMeteoMultiModelPayload[] | null;
+  upperAir: OpenMeteoMultiModelPayload | null;
   backupObservations: BackupObservationsTelemetry;
   previousRuns: PreviousRunsPayload | null;
   backtestPeriodLabel: string;
@@ -460,12 +461,18 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
   const sevenTimerUrl = `https://www.7timer.info/bin/civil.php?lon=${lon.toFixed(3)}&lat=${lat.toFixed(3)}&ac=0&unit=metric&output=json&tzshift=0`;
   const rainViewerUrl = 'https://api.rainviewer.com/public/weather-maps.json';
 
-  // 5-point ±0.10° (~11 km) spatial neighborhood batch query (center + N/S/W/E)
+  // 5-point ±0.10° (~11 km) spatial neighborhood batch query (center + N/S/W/E) with 10m wind for convergence (-div V)
   const spatialLats = [lat, lat + 0.1, lat - 0.1, lat, lat].map((v) => v.toFixed(4)).join(',');
   const spatialLons = [lon, lon, lon, lon - 0.1, lon + 0.1].map((v) => v.toFixed(4)).join(',');
   const spatialRingUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${spatialLats}&longitude=${spatialLons}` +
-    `&hourly=precipitation,showers,weather_code&models=ecmwf_ifs,icon_seamless,gfs_seamless&forecast_days=4&timezone=auto`;
+    `&hourly=precipitation,showers,weather_code,wind_speed_10m,wind_direction_10m&models=ecmwf_ifs,icon_seamless,gfs_seamless&forecast_days=4&timezone=auto`;
+
+  // Upper-air 700–850 hPa cloud steering winds, mid-level humidity & lapse rate (gfs_seamless & icon_seamless)
+  const upperAirUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    `&hourly=wind_speed_850hPa,wind_direction_850hPa,wind_speed_700hPa,wind_direction_700hPa,relative_humidity_850hPa,relative_humidity_700hPa,temperature_850hPa,temperature_700hPa` +
+    `&models=gfs_seamless,icon_seamless&forecast_days=4&timezone=auto`;
 
   const nearestStation = findNearestBmkgStation(lat, lon)?.station ?? null;
 
@@ -473,7 +480,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
   const metHeaders = isBrowser
     ? undefined
     : {
-        'User-Agent': 'CrimsonAtmosWeather/2.2 (https://open-meteo.com; open-source-weather-dashboard)',
+        'User-Agent': 'CrimsonAtmosWeather/2.3 (https://open-meteo.com; open-source-weather-dashboard)',
       };
 
   const [
@@ -489,6 +496,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
     radarRes,
     prevRes,
     spatialRes,
+    upperAirRes,
     bmkgCapRes,
     metarRes,
   ] = await Promise.allSettled([
@@ -505,6 +513,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
     fetchJsonWithTimeout<RainViewerPayload>(rainViewerUrl, 7000),
     fetchPreviousRunsCached(lat, lon),
     fetchJsonWithTimeout<OpenMeteoMultiModelPayload[] | OpenMeteoMultiModelPayload>(spatialRingUrl, 10000),
+    fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(upperAirUrl, 9000),
     fetchBmkgNowcastWarnings(lat, lon, nearestStation),
     fetchNearestMetar(lat, lon),
   ]);
@@ -527,12 +536,54 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
 
   const currentAndNowcast = currRes.status === 'fulfilled' ? currRes.value : null;
   const rainViewer = radarRes.status === 'fulfilled' ? radarRes.value : null;
-  const steeringWindDir = currentAndNowcast?.current?.wind_direction_10m ?? 270;
+  const upperAir = upperAirRes.status === 'fulfilled' ? upperAirRes.value : null;
+
+  // Derive true 700–850 hPa cloud steering wind for live Doppler radar cone + ETA
+  let steeringWindDir = currentAndNowcast?.current?.wind_direction_10m ?? 270;
+  let steeringSpeedKmh = Math.max(currentAndNowcast?.current?.wind_speed_10m ?? 15, 8);
+  if (upperAir?.hourly?.time?.length) {
+    const currPrefix = (currentAndNowcast?.current?.time ?? '').slice(0, 13);
+    const uIdx = Math.max(
+      0,
+      upperAir.hourly.time.findIndex((t) => currPrefix && t.slice(0, 13) === currPrefix)
+    );
+    let uSum = 0;
+    let vSum = 0;
+    let wCount = 0;
+    for (const mdl of ['gfs_seamless', 'icon_seamless'] as const) {
+      for (const lvl of ['850hPa', '700hPa'] as const) {
+        const spd = (upperAir.hourly[`wind_speed_${lvl}_${mdl}`] as (number | null)[] | undefined)?.[uIdx];
+        const dir = (upperAir.hourly[`wind_direction_${lvl}_${mdl}`] as (number | null)[] | undefined)?.[uIdx];
+        if (spd != null && dir != null && Number.isFinite(spd) && Number.isFinite(dir)) {
+          const rad = (dir * Math.PI) / 180;
+          uSum += -spd * Math.sin(rad);
+          vSum += -spd * Math.cos(rad);
+          wCount++;
+        }
+      }
+    }
+    if (wCount > 0) {
+      const meanU = uSum / wCount;
+      const meanV = vSum / wCount;
+      const mag = Math.hypot(meanU, meanV);
+      if (mag > 0.5) {
+        const toDeg = (Math.atan2(meanU, meanV) * (180 / Math.PI) + 360) % 360;
+        steeringWindDir = (toDeg + 180) % 360;
+        steeringSpeedKmh = mag;
+      }
+    }
+  }
 
   let radarNowcast = unavailableRadarTelemetry();
   if (rainViewer) {
     try {
-      radarNowcast = await sampleLiveRadarNowcast(lat, lon, steeringWindDir, rainViewer);
+      radarNowcast = await sampleLiveRadarNowcast(
+        lat,
+        lon,
+        steeringWindDir,
+        rainViewer,
+        steeringSpeedKmh
+      );
     } catch {
       radarNowcast = unavailableRadarTelemetry();
     }
@@ -576,6 +627,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
     rainViewer,
     radarNowcast,
     spatialRing,
+    upperAir,
     backupObservations,
     previousRuns: prev.payload,
     backtestPeriodLabel: prev.periodLabel,

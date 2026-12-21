@@ -1,4 +1,5 @@
 import type {
+  AtmosphericKinematics,
   BacktestAuditSummary,
   CurrentConditions,
   DailyConsensusPoint,
@@ -52,6 +53,77 @@ export function localIsoToEpochHour(localIso: string, utcOffsetSeconds: number):
 export function formatHourWindow(hourLabel: string): string {
   const hh = hourLabel.slice(0, 2);
   return `${hh}:00–${hh}:59`;
+}
+
+const COMPASS_8 = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+
+export function degToCompass8(deg: number): string {
+  const normalized = ((deg % 360) + 360) % 360;
+  return COMPASS_8[Math.round(normalized / 45) % 8];
+}
+
+/**
+ * Convert meteorological wind (speed km/h, direction FROM in degrees clockwise from North)
+ * into Cartesian air-flow velocity components (u east+, v north+) in km/h.
+ */
+export function windToUv(speedKmh: number, dirFromDeg: number): { u: number; v: number } {
+  const rad = (dirFromDeg * Math.PI) / 180;
+  return {
+    u: -speedKmh * Math.sin(rad),
+    v: -speedKmh * Math.cos(rad),
+  };
+}
+
+export function uvToCompass(u: number, v: number): {
+  speedKmh: number;
+  fromDeg: number;
+  toDeg: number;
+  vectorLabel: string;
+} {
+  const speedKmh = Math.hypot(u, v);
+  if (speedKmh < 0.5) {
+    return { speedKmh: 0, fromDeg: 0, toDeg: 0, vectorLabel: 'Calm · 0 km/h' };
+  }
+  const toDeg = (Math.atan2(u, v) * (180 / Math.PI) + 360) % 360;
+  const fromDeg = (toDeg + 180) % 360;
+  return {
+    speedKmh: Number(speedKmh.toFixed(1)),
+    fromDeg: Math.round(fromDeg),
+    toDeg: Math.round(toDeg),
+    vectorLabel: `${degToCompass8(fromDeg)} → ${degToCompass8(toDeg)} · ${Math.round(speedKmh)} km/h`,
+  };
+}
+
+/**
+ * Finite-difference surface air convergence C = -div(V) = -((u_E - u_W)/dx + (v_N - v_S)/dy)
+ * scaled by 10^5 s^-1 across a ±0.10° (~11.12 km) 5-point spatial ring.
+ * C > +2 means rising/colliding air feeding clouds; C < -2 means sinking/spreading air clearing rain.
+ */
+export function computeSurfaceConvergence1e5(
+  lat: number,
+  windN: { speedKmh: number; dirFromDeg: number } | null,
+  windS: { speedKmh: number; dirFromDeg: number } | null,
+  windW: { speedKmh: number; dirFromDeg: number } | null,
+  windE: { speedKmh: number; dirFromDeg: number } | null
+): number {
+  if (!windN || !windS || !windW || !windE) return 0;
+  const n = windToUv(windN.speedKmh / 3.6, windN.dirFromDeg);
+  const s = windToUv(windS.speedKmh / 3.6, windS.dirFromDeg);
+  const w = windToUv(windW.speedKmh / 3.6, windW.dirFromDeg);
+  const e = windToUv(windE.speedKmh / 3.6, windE.dirFromDeg);
+
+  const dy = 22_239; // 0.20° latitude in meters
+  const dx = Math.max(5_000, dy * Math.cos((lat * Math.PI) / 180));
+  const div = (e.u - w.u) / dx + (n.v - s.v) / dy;
+  return Number((-div * 1e5).toFixed(2));
+}
+
+/**
+ * Espy's lifting condensation level (approximate cloud-base height above ground):
+ * LCL (m) ≈ 125 × (T_2m - Td_2m).
+ */
+export function computeLclMeters(tempC: number, dewPointC: number): number {
+  return Math.max(0, Math.round(125 * Math.max(0, tempC - dewPointC)));
 }
 
 export function isPrecipitationWmoCode(code: number | null): boolean {
@@ -774,6 +846,9 @@ export function fuseWeatherSources(
     return map;
   });
   const SPATIAL_MODELS = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless'] as const;
+  const upperAirTimeMap = new Map<string, number>();
+  raw.upperAir?.hourly?.time?.forEach((t, idx) => upperAirTimeMap.set(t, idx));
+  const UPPER_MODELS = ['gfs_seamless', 'icon_seamless'] as const;
   const backupObs = raw.backupObservations;
 
   // Align 15-min preceding bins strictly to their owning forward hour [HH:00..HH:59]
@@ -1245,14 +1320,19 @@ export function fuseWeatherSources(
     }
 
     // Exact 4-bin 15-minute nowcast integration for [HH:00..HH:59] within 0..+3h
+    // Skip zero-mm dry dilution when a strong tropical ensemble (>=50%) sees rain (Open-Meteo m15 lacks Java Doppler)
     const m15Bins = m15ByEpochHour.get(epochHour);
     let m15HourSum: number | null = null;
     if (m15Bins?.length && leadHours >= 0 && leadHours <= 3) {
       m15HourSum = Number(m15Bins.reduce((s, v) => s + v, 0).toFixed(2));
-      const nowcastSig = computeModelRainSignal(m15HourSum, null, null) ?? 0;
-      const nowWeight = leadHours <= 1 ? 0.32 : 0.2;
-      consensusProb = consensusProb * (1 - nowWeight) + nowcastSig * nowWeight;
-      consensusMm = consensusMm * 0.65 + m15HourSum * 0.35;
+      const skipDryDilution =
+        m15HourSum < 0.08 && ensembleRainProb != null && ensembleRainProb >= 0.5;
+      if (!skipDryDilution) {
+        const nowcastSig = computeModelRainSignal(m15HourSum, null, null) ?? 0;
+        const nowWeight = leadHours <= 1 ? 0.32 : 0.2;
+        consensusProb = consensusProb * (1 - nowWeight) + nowcastSig * nowWeight;
+        consensusMm = consensusMm * 0.65 + m15HourSum * 0.35;
+      }
     }
 
     // Aggregate atmospheric physics
@@ -1357,6 +1437,30 @@ export function fuseWeatherSources(
     // 5-Point ±11 km Spatial Neighborhood Ring (same exact forward hour accTimeStr = i+1)
     let spatialMaxMm = 0;
     let spatialWetPoints = 0;
+    const ptMaxMmArr: number[] = [0, 0, 0, 0, 0];
+    const readRingWind = (pIdx: number): { speedKmh: number; dirFromDeg: number } | null => {
+      if (pIdx >= spatialRing.length) return null;
+      const sIdx = spatialTimeMaps[pIdx].get(tStr);
+      if (sIdx === undefined) return null;
+      const sHourly = spatialRing[pIdx].hourly;
+      let uS = 0;
+      let vS = 0;
+      let n = 0;
+      for (const sm of SPATIAL_MODELS) {
+        const sp = getNumericSeries(sHourly, `wind_speed_10m_${sm}`)?.[sIdx] ?? null;
+        const dr = getNumericSeries(sHourly, `wind_direction_10m_${sm}`)?.[sIdx] ?? null;
+        if (sp != null && dr != null && Number.isFinite(sp) && Number.isFinite(dr)) {
+          const uv = windToUv(sp, dr);
+          uS += uv.u;
+          vS += uv.v;
+          n++;
+        }
+      }
+      if (n === 0) return null;
+      const vec = uvToCompass(uS / n, vS / n);
+      return { speedKmh: vec.speedKmh, dirFromDeg: vec.fromDeg };
+    };
+
     if (spatialRingActive) {
       for (let pIdx = 0; pIdx < spatialRing.length; pIdx++) {
         const sIdx = spatialTimeMaps[pIdx].get(accTimeStr);
@@ -1372,6 +1476,7 @@ export function fuseWeatherSources(
             if (mm >= 0.15) ptLightModels++;
           }
         }
+        if (pIdx < 5) ptMaxMmArr[pIdx] = ptMaxMm;
         if (ptMaxMm >= 0.25 || ptLightModels >= 2) {
           spatialWetPoints++;
         }
@@ -1381,33 +1486,242 @@ export function fuseWeatherSources(
     const spatialRainSignal =
       spatialMaxMm >= 0.15 ? (computeModelRainSignal(spatialMaxMm, null, null) ?? 0) : 0;
 
-    // Gate 3: Atmospheric Physics (Tropical-Safe Virga Veto + Cirrus-Only Veto + Subsidence)
-    // Humid tropical air (Td >= 18°C, T-Td 5–8°C) is pre-storm convective fuel, NOT arid virga!
-    const cirrusVeto = cloudLowMidPct < 30 && consensusMm < 1.5;
+    // Upper-air 700–850 hPa Cloud Steering Vector, Moisture & Lapse Rate (gfs + icon)
+    const fallbackSurfaceWindDir =
+      windDirSin === 0 && windDirCos === 0
+        ? 270
+        : (Math.round((Math.atan2(windDirSin, windDirCos) * 180) / Math.PI) + 360) % 360;
+    const fallbackSurfaceSpd = windN > 0 ? windSum / windN : 10;
+
+    let steeringU = 0;
+    let steeringV = 0;
+    let steeringN = 0;
+    let rh850Sum = 0;
+    let rh850N = 0;
+    let rh700Sum = 0;
+    let rh700N = 0;
+    let t850Sum = 0;
+    let t850N = 0;
+    let t700Sum = 0;
+    let t700N = 0;
+
+    const uaIdx = upperAirTimeMap.get(tStr);
+    const uaAccIdx = upperAirTimeMap.get(accTimeStr) ?? uaIdx;
+    if (uaIdx !== undefined && raw.upperAir?.hourly) {
+      const uh = raw.upperAir.hourly;
+      for (const um of UPPER_MODELS) {
+        for (const lvl of ['850hPa', '700hPa'] as const) {
+          const sp = avgPair(
+            getNumericSeries(uh, `wind_speed_${lvl}_${um}`)?.[uaIdx] ?? null,
+            uaAccIdx !== undefined ? (getNumericSeries(uh, `wind_speed_${lvl}_${um}`)?.[uaAccIdx] ?? null) : null
+          );
+          const dr = avgPair(
+            getNumericSeries(uh, `wind_direction_${lvl}_${um}`)?.[uaIdx] ?? null,
+            uaAccIdx !== undefined ? (getNumericSeries(uh, `wind_direction_${lvl}_${um}`)?.[uaAccIdx] ?? null) : null
+          );
+          if (sp != null && dr != null) {
+            const uv = windToUv(sp, dr);
+            steeringU += uv.u;
+            steeringV += uv.v;
+            steeringN++;
+          }
+        }
+        const r850 = getNumericSeries(uh, `relative_humidity_850hPa_${um}`)?.[uaIdx] ?? null;
+        if (r850 != null) {
+          rh850Sum += r850;
+          rh850N++;
+        }
+        const r700 = getNumericSeries(uh, `relative_humidity_700hPa_${um}`)?.[uaIdx] ?? null;
+        if (r700 != null) {
+          rh700Sum += r700;
+          rh700N++;
+        }
+        const t850 = getNumericSeries(uh, `temperature_850hPa_${um}`)?.[uaIdx] ?? null;
+        if (t850 != null) {
+          t850Sum += t850;
+          t850N++;
+        }
+        const t700 = getNumericSeries(uh, `temperature_700hPa_${um}`)?.[uaIdx] ?? null;
+        if (t700 != null) {
+          t700Sum += t700;
+          t700N++;
+        }
+      }
+    }
+
+    const steeringLayerSource: AtmosphericKinematics['steeringLayerSource'] =
+      steeringN > 0 ? '700_850hpa' : 'surface_fallback';
+    const steerVec =
+      steeringN > 0
+        ? uvToCompass(steeringU / steeringN, steeringV / steeringN)
+        : (() => {
+            const fb = windToUv(fallbackSurfaceSpd, fallbackSurfaceWindDir);
+            return uvToCompass(fb.u, fb.v);
+          })();
+
+    const rh850Pct = rh850N > 0 ? Math.round(rh850Sum / rh850N) : null;
+    const rh700Pct = rh700N > 0 ? Math.round(rh700Sum / rh700N) : null;
+    const lapseRate850To700C =
+      t850N > 0 && t700N > 0 ? Number((t850Sum / t850N - t700Sum / t700N).toFixed(1)) : null;
+
+    // 5-Point Surface Air Convergence C = -div(V) * 1e5 s^-1
+    const airConvergence1e5 =
+      spatialRing.length >= 5
+        ? computeSurfaceConvergence1e5(
+            meta.latitude,
+            readRingWind(1),
+            readRingWind(2),
+            readRingWind(3),
+            readRingWind(4)
+          )
+        : 0;
+    const airMotionState: AtmosphericKinematics['airMotionState'] =
+      airConvergence1e5 >= 2.0
+        ? 'converging_rising'
+        : airConvergence1e5 <= -2.0
+          ? 'diverging_sinking'
+          : 'neutral';
+
+    // Lifting Condensation Level (cloud-base height) via Espy formula
+    const cloudBaseLclM = computeLclMeters(tempC, dewPointC);
+
+    // Upwind Advection Signal: project wet ring neighbors [N, S, W, E] onto UPWIND unit vector
+    // So a storm UPWIND (moving toward user!) scores high; DOWNWIND (moving away) scores low.
+    let upwindAdvectionSignal = 0;
+    if (spatialRing.length >= 5 && steerVec.speedKmh >= 2) {
+      const upRad = (steerVec.fromDeg * Math.PI) / 180;
+      const ux = Math.sin(upRad); // East component of upwind direction
+      const uy = Math.cos(upRad); // North component of upwind direction
+      const dirs: Array<{ idx: number; dx: number; dy: number }> = [
+        { idx: 1, dx: 0, dy: 1 }, // N
+        { idx: 2, dx: 0, dy: -1 }, // S
+        { idx: 3, dx: -1, dy: 0 }, // W
+        { idx: 4, dx: 1, dy: 0 }, // E
+      ];
+      let weightedMm = 0;
+      let wSum = 0;
+      for (const d of dirs) {
+        const align = Math.max(0, d.dx * ux + d.dy * uy);
+        if (align > 0.15) {
+          weightedMm += ptMaxMmArr[d.idx] * align;
+          wSum += align;
+        }
+      }
+      if (wSum > 0) {
+        const effUpwindMm = weightedMm / wSum;
+        upwindAdvectionSignal = Number(
+          (computeModelRainSignal(effUpwindMm, null, null) ?? 0).toFixed(2)
+        );
+      }
+    }
+
+    // Separate Vicinity (±11 km) probability from Exact-Point probability!
+    const vicinityRainProb = Math.round(
+      clamp(
+        Math.max(
+          spatialRainSignal,
+          upwindAdvectionSignal * 0.9,
+          spatialWetPoints >= 2 ? 0.35 + (spatialWetPoints / 5) * 0.55 : spatialRainSignal
+        ),
+        0,
+        0.95
+      ) * 100
+    );
+
+    const rainEtaMinutes =
+      leadHours === 0
+        ? (raw.radarNowcast.rainEtaMinutes ??
+          (upwindAdvectionSignal >= 0.45 && steerVec.speedKmh >= 6
+            ? Math.max(10, Math.round((60 * 11) / Math.max(steerVec.speedKmh, 8)))
+            : null))
+        : null;
+
+    const kinematics: AtmosphericKinematics = {
+      cloudSpeedKmh: steerVec.speedKmh,
+      cloudFromDeg: steerVec.fromDeg,
+      cloudToDeg: steerVec.toDeg,
+      cloudVectorLabel: steerVec.vectorLabel,
+      steeringLayerSource,
+      airConvergence1e5,
+      airMotionState,
+      cloudBaseLclM,
+      rh850Pct,
+      rh700Pct,
+      lapseRate850To700C,
+      upwindAdvectionSignal,
+      rainEtaMinutes,
+      mathSummary:
+        airMotionState === 'converging_rising'
+          ? `Clouds ${steerVec.vectorLabel} · rising air (+${airConvergence1e5.toFixed(1)}) feeds buildup · base ~${cloudBaseLclM}m`
+          : airMotionState === 'diverging_sinking'
+            ? `Clouds ${steerVec.vectorLabel} · sinking air (${airConvergence1e5.toFixed(1)}) dries rain · base ~${cloudBaseLclM}m`
+            : `Clouds ${steerVec.vectorLabel} · neutral air (${airConvergence1e5.toFixed(1)}) · base ~${cloudBaseLclM}m`,
+    };
+
+    // Gate 3: Atmospheric Physics (Upper-Air Aware Virga/Cirrus Veto + Dry Mid-Air + Convergence)
+    const upperAirVeryMoist = rh850Pct != null && rh700Pct != null && rh850Pct >= 75 && rh700Pct >= 70;
+    const cirrusVeto = cloudLowMidPct < 30 && consensusMm < 1.5 && !upperAirVeryMoist;
     const virgaVeto =
-      ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8) && consensusMm < 1.8;
-    const subsidenceWarn = pressureDelta3h >= 2.2 && consensusMm < 1.5;
+      !upperAirVeryMoist &&
+      ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8) &&
+      consensusMm < 1.8;
+    const midAirDryEntrainment =
+      rh700Pct != null && rh700Pct < 48 && cloudBaseLclM > 750 && consensusMm < 1.8;
+    const subsidenceWarn =
+      (pressureDelta3h >= 2.2 || airConvergence1e5 <= -2.5) && consensusMm < 1.5;
     const physicsVeto = cirrusVeto || virgaVeto;
 
     if (virgaVeto) {
       consensusProb *= 0.58;
     } else if (cirrusVeto) {
       consensusProb *= 0.52;
+    } else if (midAirDryEntrainment) {
+      consensusProb *= 0.72;
     } else if (subsidenceWarn) {
-      consensusProb *= 0.86;
+      consensusProb *= airConvergence1e5 <= -2.5 ? 0.82 : 0.86;
+    }
+
+    // Positive low-level convergence + moist 850hPa + CAPE boosts storm initiation probability
+    if (
+      airConvergence1e5 >= 2.5 &&
+      (rh850Pct == null || rh850Pct >= 75) &&
+      capeMax >= 600 &&
+      !physicsVeto
+    ) {
+      consensusProb = clamp(consensusProb + 0.07, 0, 0.96);
     }
 
     gates.push({
       id: 'physics',
       label: 'Atmosphere & Virga',
-      status: physicsVeto ? 'veto' : subsidenceWarn || regime === 'convective' ? 'warn' : 'pass',
+      status: physicsVeto
+        ? 'veto'
+        : midAirDryEntrainment || subsidenceWarn || regime === 'convective'
+          ? 'warn'
+          : 'pass',
       detail: virgaVeto
-        ? `Dry air virga risk (T-Td ${dewSpreadC.toFixed(1)}°C, Td ${dewPointC.toFixed(0)}°C)`
+        ? `Dry air virga risk (LCL ${cloudBaseLclM}m, Td ${dewPointC.toFixed(0)}°C)`
         : cirrusVeto
           ? `High cirrus only (Low/Mid cloud ${cloudLowMidPct}%)`
-          : regime === 'convective'
-            ? `Patchy convective cells (CAPE ${Math.round(capeMax)})`
-            : `Cloud L/M ${cloudLowMidPct}% · T-Td ${dewSpreadC.toFixed(1)}°C`,
+          : midAirDryEntrainment
+            ? `Dry 3km air entrainment (RH700 ${rh700Pct}%)`
+            : airConvergence1e5 <= -2.5
+              ? `Sinking air diverging (${airConvergence1e5.toFixed(1)})`
+              : airConvergence1e5 >= 2.5
+                ? `Rising air converging (+${airConvergence1e5.toFixed(1)})`
+                : `LCL ${cloudBaseLclM}m · Cloud L/M ${cloudLowMidPct}%`,
+    });
+
+    gates.push({
+      id: 'kinematics',
+      label: 'Cloud & Air Flow',
+      status:
+        airMotionState === 'converging_rising' || upwindAdvectionSignal >= 0.45
+          ? 'pass'
+          : airMotionState === 'diverging_sinking' || (rh700Pct != null && rh700Pct < 50)
+            ? 'warn'
+            : 'pass',
+      detail: `${steerVec.vectorLabel} · C=${airConvergence1e5 >= 0 ? '+' : ''}${airConvergence1e5.toFixed(1)}${rh700Pct != null ? ` · RH700 ${rh700Pct}%` : ''}`,
     });
 
     // Gate 4: Run-to-Run Stability ("Trend Lock")
@@ -1480,12 +1794,17 @@ export function fuseWeatherSources(
         const groundOverridesDryRadar = metarRainingNear || bmkgCapInside;
         if (leadHours === 0 && m15Dry && !groundOverridesDryRadar) {
           radarHardVeto = true;
-          consensusProb *= 0.45;
+          // Soften radar dry damping under high tropical convective potential so pop-up storms aren't erased
+          const highConvectivePotential =
+            capeMax >= 900 && ensembleRainProb != null && ensembleRainProb >= 0.65;
+          consensusProb *= highConvectivePotential ? 0.68 : 0.45;
           gates.push({
             id: 'radar',
             label: 'Live Doppler',
             status: 'veto',
-            detail: 'Sky echo-free overhead & 45 km upwind',
+            detail: highConvectivePotential
+              ? 'Radar clear now, watching high storm fuel (CAPE)'
+              : 'Sky echo-free overhead & 45 km upwind',
           });
         } else if (leadHours === 0 && groundOverridesDryRadar) {
           gates.push({
@@ -1506,12 +1825,13 @@ export function fuseWeatherSources(
       }
     }
 
-    // Anti-False-Negative Backup 1: 5-Point ±11 km Spatial Neighborhood Convective Rescue
+    // Anti-False-Negative Backup 1: Upwind-Weighted Spatial Ring Signal (capped honestly <= 0.70 so vicinity never hijacks exact-point %)
     let spatialRescued = false;
     if (
       spatialRingActive &&
       spatialMaxMm >= 0.45 &&
       spatialWetPoints >= 2 &&
+      (upwindAdvectionSignal >= 0.35 || spatialWetPoints >= 3) &&
       !physicsVeto &&
       !radarHardVeto &&
       ((ensembleRainProb != null && ensembleRainProb >= 0.48) ||
@@ -1519,27 +1839,26 @@ export function fuseWeatherSources(
         (bmkgSignal != null && bmkgSignal >= 0.6) ||
         modelsAgreeingRain >= 2)
     ) {
-      const rescuedProb = clamp(
-        0.3 * consensusProb + 0.7 * Math.max(ensembleRainProb ?? 0.52, spatialRainSignal),
-        0,
-        0.88
+      const targetSpatialProb = Math.min(
+        0.69,
+        0.35 * consensusProb + 0.65 * Math.max(ensembleRainProb ?? 0.52, upwindAdvectionSignal || spatialRainSignal * 0.85)
       );
-      if (rescuedProb > consensusProb + 0.04) {
+      if (targetSpatialProb > consensusProb + 0.04) {
         spatialRescued = true;
       }
-      consensusProb = Math.max(consensusProb, rescuedProb);
-      consensusMm = Math.max(consensusMm, Number((spatialMaxMm * 0.4).toFixed(2)));
+      consensusProb = Math.max(consensusProb, targetSpatialProb);
+      consensusMm = Math.max(consensusMm, Number((Math.min(spatialMaxMm, 2.5) * 0.28).toFixed(2)));
     }
     if (spatialRingActive && (spatialWetPoints >= 2 || (leadHours >= 0 && leadHours <= 24))) {
       gates.push({
         id: 'spatial',
         label: 'Spatial ±11km',
         status: spatialWetPoints >= 2 ? 'pass' : spatialWetPoints === 1 && spatialMaxMm >= 0.4 ? 'warn' : 'veto',
-        detail: `${spatialWetPoints}/${spatialRing.length} pts wet · peak ${spatialMaxMm.toFixed(1)} mm`,
+        detail: `${spatialWetPoints}/${spatialRing.length} pts wet · vicinity ${vicinityRainProb}% · peak ${spatialMaxMm.toFixed(1)} mm`,
       });
     }
 
-    // Anti-False-Negative Backup 2: Ensemble-Backed Humid Tropical Recall Rescue
+    // Anti-False-Negative Backup 2: Ensemble-Backed Humid Tropical Recall Rescue (capped honestly <= 0.69)
     let ensembleRescued = false;
     if (
       ensembleRainProb != null &&
@@ -1549,12 +1868,12 @@ export function fuseWeatherSources(
       !physicsVeto &&
       !radarHardVeto
     ) {
-      const floorProb = clamp(ensembleRainProb * 0.88, 0.55, 0.84);
+      const floorProb = clamp(ensembleRainProb * 0.85, 0.55, 0.69);
       if (floorProb > consensusProb + 0.05) {
         ensembleRescued = true;
       }
       consensusProb = Math.max(consensusProb, floorProb);
-      consensusMm = Math.max(consensusMm, precipP50Mm, 0.25);
+      consensusMm = Math.max(consensusMm, precipP50Mm, 0.22);
     }
 
     // Anti-False-Negative Backup 3: Official BMKG Live Nowcast CAP 1.2 Warning Gate
@@ -1564,12 +1883,11 @@ export function fuseWeatherSources(
         consensusProb = Math.max(consensusProb, 0.82);
         consensusMm = Math.max(consensusMm, 1.2);
         bmkgCapForcedConfirm =
-          !physicsVeto &&
-          (ensembleRainProb == null ||
-            ensembleRainProb >= 0.35 ||
-            spatialWetPoints >= 1 ||
-            radarVerdictForHour === 'confirmed_overhead' ||
-            radarVerdictForHour === 'approaching');
+          ensembleRainProb == null ||
+          ensembleRainProb >= 0.35 ||
+          spatialWetPoints >= 1 ||
+          radarVerdictForHour === 'confirmed_overhead' ||
+          radarVerdictForHour === 'approaching';
         gates.push({
           id: 'bmkg_cap',
           label: 'BMKG Live Warning',
@@ -1594,7 +1912,7 @@ export function fuseWeatherSources(
         if (leadHours === 0) {
           consensusProb = Math.max(consensusProb, 0.84);
           consensusMm = Math.max(consensusMm, 0.8);
-          metarForcedConfirm = !physicsVeto && radarVerdictForHour !== 'dry_veto';
+          metarForcedConfirm = radarVerdictForHour !== 'dry_veto';
           gates.push({
             id: 'metar',
             label: 'Ground METAR',
@@ -1636,10 +1954,11 @@ export function fuseWeatherSources(
     let rainVerdict: RainVerdict = 'DRY';
     let judgementReason = `Low rain risk (${Math.round(consensusProb * 100)}%) across active models.`;
 
-    if ((radarForcedConfirm || metarForcedConfirm || bmkgCapForcedConfirm) && !physicsVeto) {
+    // Live physical observations (Doppler / METAR / BMKG CAP) always outrank NWP physics vetoes!
+    if (radarForcedConfirm || metarForcedConfirm || bmkgCapForcedConfirm) {
       rainVerdict = 'WILL_RAIN';
       if (radarForcedConfirm) {
-        judgementReason = `Confirmed by live Doppler radar (${raw.radarNowcast.overheadDbz || raw.radarNowcast.approachingDbz1h} dBZ) + multi-model consensus.`;
+        judgementReason = `Confirmed by live Doppler radar (${raw.radarNowcast.overheadDbz || raw.radarNowcast.approachingDbz1h} dBZ) + cloud flow (${steerVec.vectorLabel}).`;
       } else if (metarForcedConfirm && metar) {
         judgementReason = `Confirmed by live ground station observation (${metar.summary}).`;
       } else if (activeWarning) {
@@ -1651,7 +1970,7 @@ export function fuseWeatherSources(
     } else if (physicsVeto) {
       rainVerdict = consensusProb >= 0.32 ? 'RAIN_WATCH' : 'DRY';
       judgementReason = virgaVeto
-        ? `Dry sub-cloud air (T-Td ${dewSpreadC.toFixed(1)}°C, Td ${dewPointC.toFixed(0)}°C) likely evaporates light rain (virga).`
+        ? `Dry sub-cloud air (LCL ${cloudBaseLclM}m, Td ${dewPointC.toFixed(0)}°C) likely evaporates light rain (virga).`
         : `Mostly high cirrus clouds (Low/Mid ${cloudLowMidPct}%) — insufficient rain depth.`;
     } else if (g1Pass && g2Pass && intensityOk && !runFlipPenalty) {
       rainVerdict = 'WILL_RAIN';
@@ -1662,25 +1981,34 @@ export function fuseWeatherSources(
     ) {
       rainVerdict = 'LIKELY_RAIN';
       if (bmkgCapOverlaps && activeWarning) {
-        judgementReason = `Active BMKG warning nearby (${activeWarning.event}) lifts rain risk to ${Math.round(consensusProb * 100)}%.`;
+        judgementReason = `Active BMKG warning nearby (${activeWarning.event}) raises local risk.`;
       } else if (spatialRescued) {
-        judgementReason = `Spatial ±11km backup caught storms (${spatialWetPoints}/${spatialRing.length} pts wet, peak ${spatialMaxMm.toFixed(1)} mm) missed at exact grid point.`;
+        judgementReason = `Nearby storms (${spatialWetPoints}/${spatialRing.length} pts wet, vicinity ${vicinityRainProb}%) moving ${steerVec.vectorLabel} — exact street still uncertain.`;
       } else if (ensembleRescued && ensembleRainProb != null) {
-        judgementReason = `Humid tropical rescue: ${Math.round(ensembleRainProb * 100)}% of ${ensembleMembers.length || 206}-EPS members wet despite deterministic grid miss.`;
+        judgementReason = `Humid tropical risk: ${Math.round(ensembleRainProb * 100)}% of ${ensembleMembers.length || 206}-EPS wet, but exact-point grid misses remain.`;
       } else if (runFlipPenalty) {
-        judgementReason = `High rain chance (${Math.round(consensusProb * 100)}%), held at Likely due to single-run flip-flop.`;
+        judgementReason = `Models lean wet, held at Likely due to single-run flip-flop.`;
       } else if (regime === 'convective') {
-        judgementReason = `Patchy convective showers (${Math.round(consensusProb * 100)}%) — cells nearby, exact-point hit uncertain.`;
+        judgementReason = `Patchy convective showers moving ${steerVec.vectorLabel} — cells nearby, exact-point hit uncertain.`;
       } else if (leadHours > 72) {
-        judgementReason = `Strong long-range signal (${Math.round(consensusProb * 100)}%) — exact 1-hour timing still refining.`;
+        judgementReason = `Strong long-range signal — exact 1-hour timing still refining.`;
       } else if (!g2Pass) {
-        judgementReason = `Models lean wet (${Math.round(consensusProb * 100)}%), but 206-EPS lower quartile (p25 ${precipP25Mm.toFixed(1)} mm) leaves a dry risk.`;
+        judgementReason = `Models lean wet, but 206-EPS lower quartile (p25 ${precipP25Mm.toFixed(1)} mm) leaves a real dry risk.`;
       } else {
-        judgementReason = `Strong rain signal (${Math.round(consensusProb * 100)}%) just below strict ${Math.round(reqProb * 100)}% lock threshold.`;
+        judgementReason = `Strong rain signal just below strict ${Math.round(reqProb * 100)}% lock threshold.`;
       }
     } else if (consensusProb >= 0.3) {
       rainVerdict = 'RAIN_WATCH';
       judgementReason = `Scattered/borderline signal (${modelsAgreeingRain}/${totalActiveModels} centers agree) — keep an umbrella handy.`;
+    }
+
+    // Hard Honesty Probability Caps: >= 74% is strictly reserved for locked WILL_RAIN!
+    if (rainVerdict === 'LIKELY_RAIN') {
+      consensusProb = Math.min(consensusProb, Math.min(reqProb - 0.03, 0.72));
+    } else if (rainVerdict === 'RAIN_WATCH') {
+      consensusProb = Math.min(consensusProb, 0.52);
+    } else if (rainVerdict === 'DRY') {
+      consensusProb = Math.min(consensusProb, 0.29);
     }
 
     const passCount = gates.filter((g) => g.status === 'pass').length;
@@ -1721,6 +2049,7 @@ export function fuseWeatherSources(
         ? Math.max(precipP90Mm, Number(consensusMm.toFixed(2)))
         : Number((consensusMm * 1.65).toFixed(2)),
       consensusRainProb: Math.round(consensusProb * 100),
+      vicinityRainProb,
       ensembleRainProb: ensembleRainProb != null ? Math.round(ensembleRainProb * 100) : null,
       rainVerdict,
       regime,
@@ -1728,6 +2057,7 @@ export function fuseWeatherSources(
       radarVerdict: radarVerdictForHour,
       spatialMaxMm,
       spatialWetPoints,
+      kinematics,
       judgementScore,
       judgementGates: gates,
       judgementReason,
@@ -2137,6 +2467,22 @@ export function fuseWeatherSources(
       licenseNote: 'Public Domain ICAO METAR',
     });
   }
+
+  sourcesAudit.push({
+    id: 'upper_air_steering',
+    name: '700/850 hPa Cloud Steering & 5-Point Convergence',
+    shortName: 'Cloud Physics',
+    provider: 'GFS + ICON Pressure Levels + ±11km -∇·v',
+    category: 'Nowcast/Radar',
+    weightPct: 0,
+    tempMaeC: null,
+    brierScore: null,
+    status: raw.upperAir?.hourly?.time?.length ? 'online' : 'partial',
+    currentTempC: null,
+    currentPrecipMm: null,
+    horizonHours: raw.upperAir?.hourly?.time?.length ?? 0,
+    licenseNote: 'Open-Meteo CC BY 4.0',
+  });
 
   const activeSourcesCount = sourcesAudit.filter((s) => s.status !== 'degraded').length;
   calibration.summary.ensembleMemberCount = ensembleMembers.length;

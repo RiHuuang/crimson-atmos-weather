@@ -236,6 +236,7 @@ const WIDGET_LABELS: Array<{ id: string; label: string }> = [
   { id: 'sevenDay', label: '1-Week Forecast Bars' },
   { id: 'audit', label: 'Accuracy & Model Weight' },
   { id: 'radar', label: 'Live RainViewer Radar' },
+  { id: 'physics', label: 'Cloud Motion & Math Guide' },
   { id: 'wind', label: 'Wind Compass' },
   { id: 'aqi', label: 'Air Quality & UV' },
   { id: 'atmo', label: 'Humidity & Pressure' },
