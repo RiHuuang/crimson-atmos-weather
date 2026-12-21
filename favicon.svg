@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <radialGradient id="bg" cx="35%" cy="25%" r="85%">
+      <stop offset="0%" stop-color="#8A0A2A" />
+      <stop offset="60%" stop-color="#3D0716" />
+      <stop offset="100%" stop-color="#110308" />
+    </radialGradient>
+    <radialGradient id="sun" cx="40%" cy="35%" r="70%">
+      <stop offset="0%" stop-color="#FFEAD8" />
+      <stop offset="100%" stop-color="#F39476" />
+    </radialGradient>
+    <linearGradient id="cloud" x1="28" y1="44" x2="96" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF7F3" />
+      <stop offset="100%" stop-color="#ECCED6" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)" stroke="#F3A68E" stroke-opacity="0.45" stroke-width="2" />
+  <circle cx="80" cy="48" r="18" fill="url(#sun)" />
+  <path d="M35 80h56a14 14 0 0 0 2-27.8A20 20 0 0 0 54.5 47a15 15 0 0 0-19.5 14A10.5 10.5 0 0 0 35 80Z" fill="url(#cloud)" />
+  <line x1="48" y1="88" x2="43" y2="102" stroke="#7CE8FF" stroke-width="5" stroke-linecap="round" />
+  <line x1="65" y1="88" x2="60" y2="102" stroke="#7CE8FF" stroke-width="5" stroke-linecap="round" />
+  <line x1="82" y1="88" x2="77" y2="102" stroke="#7CE8FF" stroke-width="5" stroke-linecap="round" />
+</svg>
