@@ -222,8 +222,8 @@ export default function App() {
       if (data.nextRainAlert.targetEpochMs) {
         setSelectedEpochMs(data.nextRainAlert.targetEpochMs);
       } else {
-        const seventeen = data.hourly.find((h) => h.dateKey === defaultDate && h.hourLabel === '17:00');
-        setSelectedEpochMs(seventeen?.epochMs ?? data.hourly[0]?.epochMs ?? 0);
+        const eighteen = data.hourly.find((h) => h.dateKey === defaultDate && h.hourLabel === '18:00');
+        setSelectedEpochMs(eighteen?.epochMs ?? data.hourly[0]?.epochMs ?? 0);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load multi-source forecast');
@@ -393,7 +393,7 @@ export default function App() {
                   Crimson Atmos
                 </div>
                 <div className="text-[10px] font-medium text-[var(--accent-warm)]">
-                  15-Source Precision
+                  7-Gate · 206-EPS
                 </div>
               </div>
             </div>
@@ -482,7 +482,7 @@ export default function App() {
                 [
                   { id: 'dashboard' as const, label: 'Bento', icon: LayoutGrid },
                   { id: 'studio' as const, label: 'Widgets & Motion', icon: Sparkles },
-                  { id: 'audit' as const, label: '15-Source Audit', icon: Activity },
+                  { id: 'audit' as const, label: 'Judgement Audit', icon: Activity },
                 ]
               ).map(({ id, label, icon: Icon }) => {
                 const active = activeTab === id;
@@ -728,7 +728,7 @@ export default function App() {
         {/* Footer Attribution */}
         <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
           <span>
-            Open-source fusion: ECMWF IFS/AIFS, NOAA GFS, DWD ICON, UKMO, JMA, GEM, Météo-France, CMA GRAPES, MET Norway, 7Timer!, 122-Member EPS, RainViewer & ERA5.
+            Open-source 7-gate fusion: ECMWF 9km HRES, ECMWF AIFS AI, DWD ICON, NOAA GFS/HRRR, UKMO, Météo-France AROME, KNMI, DMI, GEM, JMA, CMA, MET Norway, US NWS, 206-Member 6-Center EPS, Previous-Runs Stability & Live RainViewer Doppler dBZ.
           </span>
           <span className="font-mono-num">
             {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}

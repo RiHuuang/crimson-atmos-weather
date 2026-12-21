@@ -1,212 +1,271 @@
 import { describe, it, expect } from 'vitest';
 import {
-  calibrateSkillsAndThreshold,
+  calibrateFromPreviousRuns,
   computeModelRainSignal,
   fuseWeatherSources,
+  isFlatBlockAt,
   localIsoToEpochHour,
 } from '../fusionEngine.js';
-import type { ArchivePayload, OpenMeteoMultiModelPayload, RawUpstreamBundle } from '../upstreams.js';
+import { classifyRainViewerPixel, latLonToTilePixel, unavailableRadarTelemetry } from '../radarNowcast.js';
+import type { PreviousRunsPayload, RawUpstreamBundle } from '../upstreams.js';
 
-describe('fusionEngine mathematical helpers', () => {
+function makeHourlyTimes(hours = 192, startIso = '2026-12-21T00:00'): string[] {
+  const startMs = Date.parse(`${startIso}:00Z`);
+  return Array.from({ length: hours }, (_, i) =>
+    new Date(startMs + i * 3600_000).toISOString().slice(0, 16)
+  );
+}
+
+describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
   it('aligns local ISO timestamps accurately across UTC offsets', () => {
-    // 2026-12-21T17:00 in Jakarta (UTC+7 = 25200s) == 2026-12-21T10:00 UTC
-    const jktHour = localIsoToEpochHour('2026-12-21T17:00', 7 * 3600);
-    const utcHour = localIsoToEpochHour('2026-12-21T10:00', 0);
+    const jktHour = localIsoToEpochHour('2026-12-21T18:00', 7 * 3600);
+    const utcHour = localIsoToEpochHour('2026-12-21T11:00', 0);
     expect(jktHour).toBe(utcHour);
 
-    // 2026-12-21T12:00 in New York (UTC-5 = -18000s) == 2026-12-21T17:00 UTC
     const nycHour = localIsoToEpochHour('2026-12-21T12:00', -5 * 3600);
     const utc17 = localIsoToEpochHour('2026-12-21T17:00', 0);
     expect(nycHour).toBe(utc17);
   });
 
-  it('suppresses phantom light drizzle while capturing confident rainfall', () => {
-    const phantom = computeModelRainSignal(0, 0.03, 0, 3, null);
-    expect(phantom).not.toBeNull();
-    expect(phantom!).toBeLessThan(0.1);
-
-    const storm = computeModelRainSignal(0.8, 3.2, 1.5, 95, null);
-    expect(storm).not.toBeNull();
-    expect(storm!).toBeGreaterThan(0.85);
-
-    // Null explicit probability (like JMA/AIFS/CMA) should still yield valid signal
-    const jmaSignal = computeModelRainSignal(0, 1.8, 0.4, 61, null);
-    expect(jmaSignal).not.toBeNull();
-    expect(jmaSignal!).toBeGreaterThan(0.8);
-  });
-
-  it('calibrates skill weights & achieves >80% accuracy on historical fixture', () => {
-    const hours = 120;
-    const times: string[] = [];
-    const obsTemp: number[] = [];
-    const obsPrecip: number[] = [];
-    const goodTemp: number[] = [];
-    const goodPrecip: number[] = [];
-    const noisyTemp: number[] = [];
-    const noisyPrecip: number[] = [];
-
-    const startMs = Date.UTC(2026, 11, 14, 0, 0);
-    for (let i = 0; i < hours; i++) {
-      const iso = new Date(startMs + i * 3600_000).toISOString().slice(0, 16);
-      times.push(iso);
-      const isRain = i % 10 === 5 || i % 10 === 6;
-      obsTemp.push(27);
-      obsPrecip.push(isRain ? 2.4 : 0);
-
-      goodTemp.push(27.2);
-      goodPrecip.push(isRain ? 2.1 : 0.02);
-
-      noisyTemp.push(31.5);
-      noisyPrecip.push(isRain ? 0.05 : 1.5);
+  it('uses exact forward-hour alignment (index i+1) with ZERO temporal blur from prior hour storms', () => {
+    const times = makeHourlyTimes(192);
+    // Huge storm in 17:00-17:59 (Open-Meteo index 18 -> "18:00"),
+    // completely DRY in 18:00-18:59 (Open-Meteo index 19 -> "19:00")!
+    const precip = times.map((_, idx) => (idx === 18 ? 8.5 : 0));
+    const wetModels = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless', 'meteofrance_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (const m of wetModels) {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 24);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 22.5);
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 90);
+      hourlyData[`cloud_cover_${m}`] = times.map(() => 95);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 85);
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 75);
+      hourlyData[`precipitation_${m}`] = precip;
+      hourlyData[`rain_${m}`] = precip;
+      hourlyData[`showers_${m}`] = times.map(() => 0);
+      hourlyData[`weather_code_${m}`] = times.map((_, idx) => (idx === 18 ? 65 : 2));
     }
 
-    const archive: ArchivePayload = {
-      hourly: { time: times, temperature_2m: obsTemp, precipitation: obsPrecip },
-    };
-    const historicalForecast: OpenMeteoMultiModelPayload = {
-      latitude: -6.2,
-      longitude: 106.8,
-      timezone: 'UTC',
-      utc_offset_seconds: 0,
-      hourly: {
-        time: times,
-        temperature_2m_ecmwf_ifs025: goodTemp,
-        precipitation_ecmwf_ifs025: goodPrecip,
-        precipitation_probability_ecmwf_ifs025: times.map((_, i) => (i % 10 === 5 || i % 10 === 6 ? 90 : 5)),
-        temperature_2m_ecmwf_aifs025_single: goodTemp,
-        precipitation_ecmwf_aifs025_single: goodPrecip,
-        temperature_2m_cma_grapes_global: noisyTemp,
-        precipitation_cma_grapes_global: noisyPrecip,
-      },
-    };
+    // 40 ensemble members confirming storm at index 18 (17:00-17:59) and dry at index 19 (18:00-18:59)
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 40; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_ecmwf_ifs025_ensemble`] = precip;
+    }
 
-    const res = calibrateSkillsAndThreshold(archive, historicalForecast, '2026-12-14 to 2026-12-19');
-    expect(res.summary.isCalibratedFromArchive).toBe(true);
-    expect(res.summary.overallAccuracyPct).toBeGreaterThan(80);
-    expect(res.summary.rainCallPrecisionPct).toBeGreaterThanOrEqual(85);
-    expect(res.weights.ecmwf_ifs025).toBeGreaterThan(res.weights.cma_grapes_global);
-  });
-
-  it('converts MET Norway m/s wind to km/h and handles partial horizons cleanly', () => {
-    const startMs = Date.UTC(2026, 11, 21, 0, 0);
-    const times = Array.from({ length: 168 }, (_, i) => {
-      const dt = new Date(startMs + i * 3600_000);
-      return dt.toISOString().slice(0, 16);
-    });
-
-    const raw: RawUpstreamBundle = {
-      multiModel: {
-        latitude: -6.2,
-        longitude: 106.8,
-        timezone: 'UTC',
-        utc_offset_seconds: 0,
-        hourly: {
-          time: times,
-          temperature_2m_ecmwf_ifs025: times.map(() => 28),
-          precipitation_ecmwf_ifs025: times.map((_, i) => (i === 17 ? 3.5 : 0)),
-          precipitation_probability_ecmwf_ifs025: times.map((_, i) => (i === 17 ? 95 : 5)),
-          weather_code_ecmwf_ifs025: times.map((_, i) => (i === 17 ? 65 : 1)),
-          relative_humidity_2m_ecmwf_ifs025: times.map(() => 85),
-          cloud_cover_ecmwf_ifs025: times.map(() => 80),
-          wind_speed_10m_ecmwf_ifs025: times.map(() => 18),
-          // JMA lacks precipitation_probability
-          temperature_2m_jma_seamless: times.map(() => 27.5),
-          precipitation_jma_seamless: times.map((_, i) => (i === 17 ? 2.8 : 0)),
-          weather_code_jma_seamless: times.map((_, i) => (i === 17 ? 63 : 2)),
-          // Meteofrance drops off after 48h
-          temperature_2m_meteofrance_seamless: times.map((_, i) => (i < 48 ? 28.2 : null)),
-          precipitation_meteofrance_seamless: times.map((_, i) => (i < 48 ? (i === 17 ? 3.0 : 0) : null)),
-        },
-      },
-      ensemble: null,
-      currentAndNowcast: null,
-      airQuality: null,
-      metNorway: {
-        properties: {
-          timeseries: [
-            {
-              time: `${times[17]}:00Z`,
-              data: {
-                instant: {
-                  details: {
-                    air_temperature: 26.8,
-                    wind_speed: 5.0, // 5.0 m/s -> 18.0 km/h
-                    relative_humidity: 90,
-                  },
-                },
-                next_1_hours: {
-                  summary: { symbol_code: 'heavyrain' },
-                  details: { precipitation_amount: 4.2 },
-                },
-              },
-            },
-          ],
-        },
-      },
-      sevenTimer: null,
-      rainViewer: null,
-      historicalArchive: null,
-      historicalForecast: null,
-      backtestPeriodLabel: 'Unit fixture',
-    };
-
-    const fused = fuseWeatherSources(raw, {
-      name: 'Jakarta',
-      country: 'Indonesia',
-      latitude: -6.2,
-      longitude: 106.8,
-    });
-
-    expect(fused.daily.length).toBe(7);
-    expect(fused.hourly.length).toBe(168);
-
-    const h17 = fused.hourly[17];
-    expect(h17.hourLabel).toBe('17:00');
-    expect(h17.rainVerdict).toBe('WILL_RAIN');
-    expect(h17.windKmh).toBeCloseTo(18.0, 1);
-
-    // Horizon past 48h still computes valid temperature without NaN
-    expect(Number.isFinite(fused.hourly[120].tempC)).toBe(true);
-    expect(fused.hourly[120].rainVerdict).toBe('DRY');
-  });
-
-  it('uses KNMI seamless as a CORS-safe substitute when 7Timer is unavailable', () => {
-    const startMs = Date.UTC(2026, 11, 21, 0, 0);
-    const times = Array.from({ length: 168 }, (_, i) => new Date(startMs + i * 3600_000).toISOString().slice(0, 16));
     const raw: RawUpstreamBundle = {
       multiModel: {
         latitude: 51.5,
         longitude: -0.1,
         timezone: 'UTC',
         utc_offset_seconds: 0,
-        hourly: {
-          time: times,
-          temperature_2m_ecmwf_ifs025: times.map(() => 10),
-          precipitation_ecmwf_ifs025: times.map((_, i) => (i === 17 ? 2.5 : 0)),
-          temperature_2m_knmi_seamless: times.map(() => 10.4),
-          precipitation_knmi_seamless: times.map((_, i) => (i === 17 ? 2.1 : 0)),
-          weather_code_knmi_seamless: times.map((_, i) => (i === 17 ? 61 : 2)),
-        },
+        hourly: hourlyData,
       },
-      ensemble: null,
+      ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
       currentAndNowcast: null,
       airQuality: null,
       metNorway: null,
+      usNws: null,
       sevenTimer: null,
       rainViewer: null,
-      historicalArchive: null,
-      historicalForecast: null,
-      backtestPeriodLabel: 'CORS substitute fixture',
+      radarNowcast: unavailableRadarTelemetry(),
+      previousRuns: null,
+      backtestPeriodLabel: 'Alignment fixture',
     };
+
     const fused = fuseWeatherSources(raw, {
       name: 'London',
       country: 'UK',
       latitude: 51.5,
       longitude: -0.1,
     });
-    const knmiAudit = fused.sourcesAudit.find((s) => s.id === 'knmi_seamless');
-    expect(knmiAudit).toBeDefined();
-    expect(knmiAudit?.status).toBe('online');
-    expect(fused.hourly[17].perSourceBreakdown.some((b) => b.sourceId === 'knmi_seamless')).toBe(true);
+
+    const h17 = fused.hourly[17]; // 17:00-17:59 reads Open-Meteo index 18
+    const h18 = fused.hourly[18]; // 18:00-18:59 reads Open-Meteo index 19
+    expect(h17.windowLabel).toBe('17:00–17:59');
+    expect(h17.rainVerdict).toBe('WILL_RAIN');
+    expect(h17.precipMm).toBeGreaterThan(5);
+
+    // Must NOT bleed 17:00 storm into dry 18:00-18:59!
+    expect(h18.windowLabel).toBe('18:00–18:59');
+    expect(h18.rainVerdict).toBe('DRY');
+    expect(h18.precipMm).toBe(0);
+  });
+
+  it('detects 3-hour / 6-hour flat disaggregation plateaus accurately', () => {
+    const flat6h = [0, 1.23, 1.23, 1.23, 1.23, 1.23, 1.23, 0];
+    expect(isFlatBlockAt(flat6h, 1)).toBe(true);
+    expect(isFlatBlockAt(flat6h, 3)).toBe(true);
+    expect(isFlatBlockAt(flat6h, 6)).toBe(true);
+
+    const sharp1h = [0, 0.2, 1.8, 0.5, 0];
+    expect(isFlatBlockAt(sharp1h, 2)).toBe(false);
+  });
+
+  it('vetoes false rain under arid virga (large T-Td) or high-cirrus-only sky', () => {
+    const times = makeHourlyTimes(192);
+    const models = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+
+    for (const m of models) {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 34);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 25); // T - Td = 9°C -> dry virga!
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 58);
+      hourlyData[`cloud_cover_${m}`] = times.map(() => 90);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 10); // Cirrus only!
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 15);
+      hourlyData[`precipitation_${m}`] = times.map((_, idx) => (idx === 19 ? 0.9 : 0));
+      hourlyData[`rain_${m}`] = times.map((_, idx) => (idx === 19 ? 0.9 : 0));
+      hourlyData[`showers_${m}`] = times.map(() => 0);
+      hourlyData[`weather_code_${m}`] = times.map((_, idx) => (idx === 19 ? 61 : 2));
+    }
+
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 30; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_icon_seamless_eps`] = times.map((_, idx) =>
+        idx === 19 ? 0.9 : 0
+      );
+    }
+
+    const fused = fuseWeatherSources(
+      {
+        multiModel: { latitude: 33.4, longitude: -112.0, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: null,
+        airQuality: null,
+        metNorway: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: unavailableRadarTelemetry(),
+        previousRuns: null,
+        backtestPeriodLabel: 'Virga fixture',
+      },
+      { name: 'Phoenix', country: 'USA', latitude: 33.4, longitude: -112.0 }
+    );
+
+    const h18 = fused.hourly[18];
+    expect(h18.rainVerdict).not.toBe('WILL_RAIN');
+    expect(h18.judgementGates.some((g) => g.id === 'physics' && g.status === 'veto')).toBe(true);
+  });
+
+  it('applies Live Doppler clear-sky veto at current hour and confirms overhead storm echoes', () => {
+    const nowHourIso = new Date(Math.floor(Date.now() / 3600_000) * 3600_000).toISOString().slice(0, 16);
+    const times = makeHourlyTimes(192, nowHourIso);
+    const models = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+
+    for (const m of models) {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 27);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 25);
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 88);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 80);
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 80);
+      hourlyData[`precipitation_${m}`] = times.map((_, idx) => (idx === 1 ? 1.5 : 0));
+      hourlyData[`rain_${m}`] = times.map((_, idx) => (idx === 1 ? 1.5 : 0));
+      hourlyData[`showers_${m}`] = times.map(() => 0);
+    }
+
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 30; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_gfs`] = times.map((_, idx) => (idx === 1 ? 1.5 : 0));
+    }
+
+    // Case 1: Live Doppler online and bone dry overhead & 45km upwind -> VETO
+    const vetoed = fuseWeatherSources(
+      {
+        multiModel: { latitude: -6.2, longitude: 106.8, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: null,
+        airQuality: null,
+        metNorway: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: {
+          coverageActive: true,
+          overheadDbz: 0,
+          approachingDbz1h: 0,
+          echoTrend: 'dry',
+          verdict: 'dry_veto',
+          summary: 'Live Doppler radar online — sky echo-free',
+          sampledAt: new Date().toISOString(),
+        },
+        previousRuns: null,
+        backtestPeriodLabel: 'Radar veto fixture',
+      },
+      { name: 'Jakarta', country: 'Indonesia', latitude: -6.2, longitude: 106.8 }
+    );
+    expect(vetoed.hourly[0].rainVerdict).not.toBe('WILL_RAIN');
+    expect(vetoed.hourly[0].judgementGates.some((g) => g.id === 'radar' && g.status === 'veto')).toBe(true);
+
+    // Case 2: Live Doppler confirms 35 dBZ overhead -> WILL_RAIN
+    const confirmed = fuseWeatherSources(
+      {
+        multiModel: { latitude: -6.2, longitude: 106.8, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: null,
+        airQuality: null,
+        metNorway: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: {
+          coverageActive: true,
+          overheadDbz: 35,
+          approachingDbz1h: 28,
+          echoTrend: 'steady',
+          verdict: 'confirmed_overhead',
+          summary: 'Active rain overhead (35 dBZ)',
+          sampledAt: new Date().toISOString(),
+        },
+        previousRuns: null,
+        backtestPeriodLabel: 'Radar confirm fixture',
+      },
+      { name: 'Jakarta', country: 'Indonesia', latitude: -6.2, longitude: 106.8 }
+    );
+    expect(confirmed.hourly[0].rainVerdict).toBe('WILL_RAIN');
+  });
+
+  it('calibrates strict-hour 24h-ahead threshold with floor >= 72%', () => {
+    const startMs = Date.now() - 8 * 86400_000;
+    const times = Array.from({ length: 180 }, (_, i) =>
+      new Date(startMs + i * 3600_000).toISOString().slice(0, 16)
+    );
+    const prevHourly: Record<string, (number | null)[] | string[]> = { time: times };
+    for (const m of ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless', 'meteofrance_seamless']) {
+      const wet = times.map((_, i) => (i % 12 === 6 ? 2.4 : 0));
+      prevHourly[`precipitation_${m}`] = wet;
+      prevHourly[`precipitation_previous_day1_${m}`] = wet;
+      prevHourly[`precipitation_previous_day2_${m}`] = wet;
+      prevHourly[`temperature_2m_${m}`] = times.map(() => 25);
+      prevHourly[`temperature_2m_previous_day1_${m}`] = times.map(() => 25.4);
+    }
+
+    const cal = calibrateFromPreviousRuns({ hourly: prevHourly } as PreviousRunsPayload, '10d strict');
+    expect(cal.calibratedThreshold).toBeGreaterThanOrEqual(0.72);
+    expect(cal.summary.strictHourPrecisionPct).toBeGreaterThanOrEqual(90);
+    expect(cal.summary.isCalibratedFromArchive).toBe(true);
+  });
+
+  it('decodes RainViewer Scheme 0 RGBA pixels and tile coordinates accurately', () => {
+    expect(classifyRainViewerPixel(0, 0, 0, 0)).toBe(0);
+    expect(classifyRainViewerPixel(146, 136, 113, 100)).toBe(15); // mist
+    expect(classifyRainViewerPixel(136, 221, 238, 255)).toBe(22); // light cyan
+    expect(classifyRainViewerPixel(0, 163, 224, 255)).toBe(28); // moderate blue
+    expect(classifyRainViewerPixel(0, 85, 136, 255)).toBe(35); // deep blue heavy
+    expect(classifyRainViewerPixel(255, 238, 0, 255)).toBe(43); // yellow storm
+
+    const coords = latLonToTilePixel(-6.2088, 106.8456, 7);
+    expect(coords.tileX).toBe(101);
+    expect(coords.tileY).toBe(66);
+    expect(coords.px).toBeGreaterThanOrEqual(0);
+    expect(coords.px).toBeLessThanOrEqual(255);
+  });
+
+  it('keeps phantom trace drizzle below 10% and ignores stale prob on dry hours', () => {
+    expect(computeModelRainSignal(0.03, 3, null)!).toBeLessThan(0.08);
+    expect(computeModelRainSignal(0.0, 2, 80)!).toBeLessThanOrEqual(0.35);
+    expect(computeModelRainSignal(2.2, 63, 95)!).toBeGreaterThan(0.9);
   });
 });

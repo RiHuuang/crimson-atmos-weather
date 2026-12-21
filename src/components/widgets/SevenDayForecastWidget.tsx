@@ -1,6 +1,6 @@
 import React from 'react';
 import { motion } from 'framer-motion';
-import { CloudRain, Check } from 'lucide-react';
+import { CloudDrizzle, CloudRain, Check } from 'lucide-react';
 import type { DailyConsensusPoint, FusedWeatherResponse } from '../../types/weather';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
 import { WeatherGlyph } from '../motion/WeatherGlyph';
@@ -46,6 +46,7 @@ export const SevenDayForecastWidget: React.FC<SevenDayForecastWidgetProps> = ({
           const leftPct = ((day.tempMinC - weekMin) / rangeSpan) * 100;
           const widthPct = Math.max(10, ((day.tempMaxC - day.tempMinC) / rangeSpan) * 100);
           const isWillRain = day.rainVerdict === 'WILL_RAIN';
+          const isLikely = day.rainVerdict === 'LIKELY_RAIN';
           const isWatch = day.rainVerdict === 'RAIN_WATCH';
 
           return (
@@ -91,18 +92,22 @@ export const SevenDayForecastWidget: React.FC<SevenDayForecastWidgetProps> = ({
                   className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold ${
                     isWillRain
                       ? 'bg-[#7CE8FF]/18 text-[var(--rain-ice)]'
-                      : isWatch
-                        ? 'bg-[#FBBF24]/18 text-[var(--watch-amber)]'
-                        : 'bg-[#5EF2B6]/12 text-[var(--ok-mint)]'
+                      : isLikely
+                        ? 'bg-[#FF7A99]/18 text-[#FF9DB5]'
+                        : isWatch
+                          ? 'bg-[#FBBF24]/18 text-[var(--watch-amber)]'
+                          : 'bg-[#5EF2B6]/12 text-[var(--ok-mint)]'
                   }`}
                 >
                   {isWillRain ? (
                     <CloudRain className="h-2.5 w-2.5" />
+                  ) : isLikely ? (
+                    <CloudDrizzle className="h-2.5 w-2.5" />
                   ) : (
                     <Check className="h-2.5 w-2.5" />
                   )}
                   <span className="font-mono-num">
-                    {isWillRain
+                    {isWillRain || isLikely
                       ? `${day.peakRainHour} · ${day.maxRainProb}%`
                       : `${day.maxRainProb}%`}
                   </span>

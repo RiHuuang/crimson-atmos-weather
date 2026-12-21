@@ -83,8 +83,8 @@ export const SourceConsensusAuditWidget: React.FC<SourceConsensusAuditWidgetProp
     <InteractiveWidgetCard
       motionFeel={motionFeel}
       spanClass={spanClass}
-      title="Accuracy & 15-Source Fusion"
-      badge={`${backtest.verifiedHours}h ERA5 Backtest`}
+      title="7-Gate Judgement & Super-Ensemble"
+      badge={`${backtest.verifiedHours}h 24h-Ahead Backtest`}
       layoutId="widget-audit"
       onExpand={onExpand}
       testId="accuracy-audit-widget"
@@ -94,12 +94,12 @@ export const SourceConsensusAuditWidget: React.FC<SourceConsensusAuditWidgetProp
         <div className="flex shrink-0 items-center justify-center gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[#19050B]/65 p-3.5">
           <RadialGauge
             value={backtest.overallAccuracyPct}
-            label="Overall Acc."
+            label="Strict Acc."
             color="#5EF2B6"
           />
           <RadialGauge
-            value={backtest.rainCallPrecisionPct}
-            label="Rain Precision"
+            value={backtest.strictHourPrecisionPct}
+            label="Lock Prec."
             color="#7CE8FF"
           />
         </div>
@@ -117,7 +117,7 @@ export const SourceConsensusAuditWidget: React.FC<SourceConsensusAuditWidgetProp
                 onClick={onOpenAuditTab}
                 className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent-warm)] hover:underline cursor-pointer"
               >
-                Full 15-Source Audit →
+                Full {backtest.totalSourcesTracked}-Source Audit →
               </button>
             )}
           </div>
@@ -148,11 +148,11 @@ export const SourceConsensusAuditWidget: React.FC<SourceConsensusAuditWidgetProp
           <div className="flex flex-wrap items-center gap-3 pt-1 text-[10px] text-[var(--text-muted)]">
             <span className="inline-flex items-center gap-1">
               <Sparkles className="h-3 w-3 text-[var(--accent-warm)]" />
-              {backtest.ensembleMemberCount || 122} perturbed ensemble members
+              {backtest.ensembleMemberCount || 206} perturbed ensemble members (6 centers)
             </span>
             <span className="inline-flex items-center gap-1">
               <Activity className="h-3 w-3 text-[var(--rain-ice)]" />
-              {backtest.activeSourcesCount}/15 sources online
+              {backtest.activeSourcesCount}/{backtest.totalSourcesTracked} sources online
             </span>
           </div>
         </div>

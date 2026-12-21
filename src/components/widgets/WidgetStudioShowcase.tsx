@@ -35,6 +35,7 @@ export const StandaloneWidgetCard: React.FC<{
   const wmo = describeWmoCode(data.current.weatherCode);
   const alert = data.nextRainAlert;
   const isWillRain = alert.verdict === 'WILL_RAIN';
+  const isLikely = alert.verdict === 'LIKELY_RAIN';
   const next5 = data.hourly.slice(0, 5);
   const transition = MOTION_PRESETS[motionFeel].transition;
 
@@ -64,8 +65,8 @@ export const StandaloneWidgetCard: React.FC<{
         />
 
         <div className="flex items-center justify-between text-[10px] font-semibold">
-          <span className={isWillRain ? 'text-[var(--rain-ice)]' : 'text-[var(--ok-mint)]'}>
-            {isWillRain ? `${alert.targetHourLabel} RAIN` : 'DRY LOCK'}
+          <span className={isWillRain ? 'text-[var(--rain-ice)]' : isLikely ? 'text-[#FF9DB5]' : 'text-[var(--ok-mint)]'}>
+            {isWillRain ? `${alert.targetHourLabel} LOCK` : isLikely ? `${alert.targetHourLabel} LIKELY` : 'DRY LOCK'}
           </span>
           <span className="font-mono-num text-[var(--text-secondary)]">
             {data.backtest.overallAccuracyPct.toFixed(0)}% acc
@@ -153,9 +154,11 @@ export const StandaloneWidgetCard: React.FC<{
                   className={`w-full rounded-full ${
                     h.rainVerdict === 'WILL_RAIN'
                       ? 'bg-[var(--rain-ice)]'
-                      : h.rainVerdict === 'RAIN_WATCH'
-                        ? 'bg-[var(--watch-amber)]'
-                        : 'bg-[#D9385A]'
+                      : h.rainVerdict === 'LIKELY_RAIN'
+                        ? 'bg-[#FF7A99]'
+                        : h.rainVerdict === 'RAIN_WATCH'
+                          ? 'bg-[var(--watch-amber)]'
+                          : 'bg-[#D9385A]'
                   }`}
                   style={{ height: `${Math.max(15, h.consensusRainProb)}%` }}
                 />
@@ -229,7 +232,7 @@ interface WidgetStudioShowcaseProps {
 
 const WIDGET_LABELS: Array<{ id: string; label: string }> = [
   { id: 'hero', label: 'Hero Weather Canvas' },
-  { id: 'rainClock', label: 'Pinpoint 17:00 Rain Clock' },
+  { id: 'rainClock', label: 'Pinpoint 18:00 Rain Judge' },
   { id: 'sevenDay', label: '1-Week Forecast Bars' },
   { id: 'audit', label: 'Accuracy & Model Weight' },
   { id: 'radar', label: 'Live RainViewer Radar' },

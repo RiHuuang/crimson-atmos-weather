@@ -1,101 +1,141 @@
-import type { WeatherSourceId, SourceCategory } from '../src/types/weather.js';
+import type { RadarNowcastTelemetry, SourceCategory, WeatherSourceId } from '../src/types/weather.js';
+import { sampleLiveRadarNowcast, unavailableRadarTelemetry } from './radarNowcast.js';
 
-export const DETERMINISTIC_MODELS = [
+export interface DeterministicModelMeta {
+  id: WeatherSourceId;
+  name: string;
+  shortName: string;
+  provider: string;
+  category: SourceCategory;
+  licenseNote: string;
+  baseWeight: number;
+  isSharpNative: boolean;
+}
+
+export const DETERMINISTIC_MODELS: readonly DeterministicModelMeta[] = [
   {
-    id: 'ecmwf_ifs025' as const,
-    name: 'ECMWF IFS 0.25°',
-    shortName: 'ECMWF IFS',
+    id: 'ecmwf_ifs',
+    name: 'ECMWF IFS 9km HRES (1h Sharp)',
+    shortName: 'ECMWF 9km',
     provider: 'ECMWF (Europe)',
-    category: 'Global NWP' as SourceCategory,
+    category: 'Global NWP (1h Sharp)',
     licenseNote: 'Open Data CC BY 4.0',
-    baseWeight: 1.35,
+    baseWeight: 1.5,
+    isSharpNative: true,
   },
   {
-    id: 'ecmwf_aifs025_single' as const,
-    name: 'ECMWF AIFS 0.25° AI',
+    id: 'ecmwf_aifs025_single',
+    name: 'ECMWF AIFS 0.25° AI Model',
     shortName: 'ECMWF AIFS',
     provider: 'ECMWF Machine Learning',
-    category: 'AI Model' as SourceCategory,
+    category: 'AI Model',
     licenseNote: 'Open Data CC BY 4.0',
-    baseWeight: 1.3,
+    baseWeight: 1.25,
+    isSharpNative: false,
   },
   {
-    id: 'icon_seamless' as const,
-    name: 'DWD ICON Seamless',
+    id: 'icon_seamless',
+    name: 'DWD ICON Seamless (Global + 2km)',
     shortName: 'ICON',
     provider: 'Deutscher Wetterdienst',
-    category: 'Global NWP' as SourceCategory,
+    category: 'Global NWP (1h Sharp)',
     licenseNote: 'Open Data CC BY 4.0',
-    baseWeight: 1.15,
+    baseWeight: 1.3,
+    isSharpNative: true,
   },
   {
-    id: 'gfs_seamless' as const,
-    name: 'NOAA GFS + HRRR',
+    id: 'gfs_seamless',
+    name: 'NOAA GFS + HRRR 3km',
     shortName: 'NOAA GFS',
     provider: 'NOAA / NCEP (USA)',
-    category: 'Global NWP' as SourceCategory,
+    category: 'Global NWP (1h Sharp)',
     licenseNote: 'Public Domain',
-    baseWeight: 1.08,
+    baseWeight: 1.2,
+    isSharpNative: true,
   },
   {
-    id: 'ukmo_seamless' as const,
-    name: 'UK Met Office Seamless',
+    id: 'ukmo_seamless',
+    name: 'UK Met Office Seamless (10km/2km)',
     shortName: 'UKMO',
     provider: 'UK Met Office',
-    category: 'Global NWP' as SourceCategory,
+    category: 'Global NWP (1h Sharp)',
     licenseNote: 'OGL Open Data',
-    baseWeight: 1.1,
+    baseWeight: 1.25,
+    isSharpNative: true,
   },
   {
-    id: 'gem_seamless' as const,
-    name: 'GEM Seamless',
-    shortName: 'GEM',
-    provider: 'Environment Canada',
-    category: 'Global NWP' as SourceCategory,
-    licenseNote: 'Open Gov Canada',
-    baseWeight: 0.98,
-  },
-  {
-    id: 'jma_seamless' as const,
-    name: 'JMA GSM/MSM Seamless',
-    shortName: 'JMA',
-    provider: 'Japan Meteorological Agency',
-    category: 'Regional High-Res' as SourceCategory,
-    licenseNote: 'JMA Open Data',
-    baseWeight: 0.96,
-  },
-  {
-    id: 'meteofrance_seamless' as const,
-    name: 'Météo-France ARPEGE/AROME',
+    id: 'meteofrance_seamless',
+    name: 'Météo-France ARPEGE / AROME 1.3km',
     shortName: 'AROME',
     provider: 'Météo-France',
-    category: 'Regional High-Res' as SourceCategory,
+    category: 'Regional High-Res',
     licenseNote: 'Etalab Open License',
-    baseWeight: 1.05,
+    baseWeight: 1.18,
+    isSharpNative: true,
   },
   {
-    id: 'cma_grapes_global' as const,
+    id: 'knmi_seamless',
+    name: 'KNMI HARMONIE / IFS Seamless',
+    shortName: 'KNMI',
+    provider: 'Royal Netherlands Met Inst.',
+    category: 'Regional High-Res',
+    licenseNote: 'KNMI Open Data CC BY 4.0',
+    baseWeight: 1.1,
+    isSharpNative: true,
+  },
+  {
+    id: 'dmi_seamless',
+    name: 'DMI HARMONIE Seamless',
+    shortName: 'DMI',
+    provider: 'Danish Met Institute',
+    category: 'Regional High-Res',
+    licenseNote: 'DMI Open Data CC BY 4.0',
+    baseWeight: 1.05,
+    isSharpNative: true,
+  },
+  {
+    id: 'gem_seamless',
+    name: 'GEM Seamless (GDPS / RDPS)',
+    shortName: 'GEM',
+    provider: 'Environment Canada',
+    category: 'Global NWP',
+    licenseNote: 'Open Gov Canada',
+    baseWeight: 1.0,
+    isSharpNative: false,
+  },
+  {
+    id: 'jma_seamless',
+    name: 'JMA GSM / MSM Seamless',
+    shortName: 'JMA',
+    provider: 'Japan Meteorological Agency',
+    category: 'Global NWP',
+    licenseNote: 'JMA Open Data',
+    baseWeight: 0.96,
+    isSharpNative: false,
+  },
+  {
+    id: 'cma_grapes_global',
     name: 'CMA GRAPES Global',
     shortName: 'GRAPES',
     provider: 'China Meteorological Admin',
-    category: 'Global NWP' as SourceCategory,
+    category: 'Global NWP',
     licenseNote: 'Open-Meteo Mirror',
     baseWeight: 0.85,
-  },
-  {
-    id: 'best_match' as const,
-    name: 'Open-Meteo Local Best-Match',
-    shortName: 'Best-Match',
-    provider: 'Open-Meteo Mosaic',
-    category: 'Regional High-Res' as SourceCategory,
-    licenseNote: 'CC BY 4.0',
-    baseWeight: 1.2,
+    isSharpNative: false,
   },
 ] as const;
 
+export const PREVIOUS_RUNS_MODELS = [
+  'ecmwf_ifs',
+  'icon_seamless',
+  'gfs_seamless',
+  'ukmo_seamless',
+  'meteofrance_seamless',
+] as const;
+
 export const DETERMINISTIC_MODEL_IDS: WeatherSourceId[] = DETERMINISTIC_MODELS.map((m) => m.id);
-const MODEL_QUERY_STRING = DETERMINISTIC_MODEL_IDS.join(',');
-const MULTI_MODEL_FETCH_STRING = `${MODEL_QUERY_STRING},knmi_seamless`;
+const MULTI_MODEL_QUERY = DETERMINISTIC_MODEL_IDS.join(',');
+const PREVIOUS_RUNS_QUERY = PREVIOUS_RUNS_MODELS.join(',');
 
 export interface OpenMeteoMultiModelPayload {
   latitude: number;
@@ -190,6 +230,18 @@ export interface MetNorwayPayload {
   };
 }
 
+export interface UsNwsHourlyPayload {
+  properties?: {
+    periods?: Array<{
+      startTime: string;
+      temperature: number;
+      temperatureUnit: string;
+      probabilityOfPrecipitation?: { value: number | null };
+      shortForecast?: string;
+    }>;
+  };
+}
+
 export interface SevenTimerPayload {
   init?: string;
   dataseries?: Array<{
@@ -213,11 +265,10 @@ export interface RainViewerPayload {
   };
 }
 
-export interface ArchivePayload {
+export interface PreviousRunsPayload {
   hourly: {
     time: string[];
-    temperature_2m: (number | null)[];
-    precipitation: (number | null)[];
+    [key: string]: (number | null)[] | string[];
   };
 }
 
@@ -227,14 +278,19 @@ export interface RawUpstreamBundle {
   currentAndNowcast: OpenMeteoCurrentPayload | null;
   airQuality: OpenMeteoAirQualityPayload | null;
   metNorway: MetNorwayPayload | null;
+  usNws: UsNwsHourlyPayload | null;
   sevenTimer: SevenTimerPayload | null;
   rainViewer: RainViewerPayload | null;
-  historicalArchive: ArchivePayload | null;
-  historicalForecast: OpenMeteoMultiModelPayload | null;
+  radarNowcast: RadarNowcastTelemetry;
+  previousRuns: PreviousRunsPayload | null;
   backtestPeriodLabel: string;
 }
 
-async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number, headers?: Record<string, string>): Promise<T> {
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs: number,
+  headers?: Record<string, string>
+): Promise<T> {
   const res = await fetch(url, {
     headers: {
       Accept: 'application/json',
@@ -248,71 +304,88 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number, headers?:
   return (await res.json()) as T;
 }
 
-const backtestCache = new Map<
+const prevRunsCache = new Map<
   string,
-  { expiresAt: number; archive: ArchivePayload | null; forecast: OpenMeteoMultiModelPayload | null; periodLabel: string }
+  { expiresAt: number; payload: PreviousRunsPayload | null; periodLabel: string }
 >();
 
-function formatUtcDate(date: Date): string {
-  return date.toISOString().slice(0, 10);
-}
-
-async function fetchHistoricalBacktest(lat: number, lon: number) {
-  const cacheKey = `${lat.toFixed(2)},${lon.toFixed(2)}`;
-  const cached = backtestCache.get(cacheKey);
+async function fetchPreviousRunsCached(lat: number, lon: number) {
+  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
+  const cached = prevRunsCache.get(key);
   if (cached && cached.expiresAt > Date.now()) {
-    return {
-      archive: cached.archive,
-      forecast: cached.forecast,
-      periodLabel: cached.periodLabel,
-    };
+    return { payload: cached.payload, periodLabel: cached.periodLabel };
   }
 
   const now = new Date();
-  const startDateObj = new Date(now.getTime() - 7 * 86400_000);
-  const endDateObj = new Date(now.getTime() - 3 * 86400_000);
-  const startDate = formatUtcDate(startDateObj);
-  const endDate = formatUtcDate(endDateObj);
-  const periodLabel = `${startDate} to ${endDate} (UTC ERA5)`;
+  const startLabel = new Date(now.getTime() - 10 * 86400_000).toISOString().slice(0, 10);
+  const endLabel = now.toISOString().slice(0, 10);
+  const periodLabel = `${startLabel} to ${endLabel} (10-Day 24h-Ahead Strict)`;
 
-  const archiveUrl = `https://archive-api.open-meteo.com/v1/archive?latitude=${lat}&longitude=${lon}&start_date=${startDate}&end_date=${endDate}&hourly=temperature_2m,precipitation&timezone=UTC`;
-  const fcUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&start_date=${startDate}&end_date=${endDate}&hourly=temperature_2m,precipitation,precipitation_probability,weather_code&models=${MODEL_QUERY_STRING}&timezone=UTC`;
+  const url =
+    `https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    `&hourly=precipitation,precipitation_previous_day1,precipitation_previous_day2,temperature_2m,temperature_2m_previous_day1` +
+    `&models=${PREVIOUS_RUNS_QUERY}&past_days=7&forecast_days=4&timezone=UTC`;
 
-  const [archRes, fcRes] = await Promise.allSettled([
-    fetchJsonWithTimeout<ArchivePayload>(archiveUrl, 12000),
-    fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(fcUrl, 12000),
-  ]);
-
-  const archive = archRes.status === 'fulfilled' ? archRes.value : null;
-  const forecast = fcRes.status === 'fulfilled' ? fcRes.value : null;
-
-  if (archive && forecast) {
-    backtestCache.set(cacheKey, {
-      expiresAt: Date.now() + 6 * 3600_000,
-      archive,
-      forecast,
+  try {
+    const payload = await fetchJsonWithTimeout<PreviousRunsPayload>(url, 22000);
+    prevRunsCache.set(key, {
+      expiresAt: Date.now() + 3 * 3600_000,
+      payload,
       periodLabel,
     });
+    return { payload, periodLabel };
+  } catch {
+    return { payload: null, periodLabel: 'Previous-runs archive unavailable' };
   }
+}
 
-  return { archive, forecast, periodLabel };
+async function fetchUsNwsHourly(lat: number, lon: number): Promise<UsNwsHourlyPayload | null> {
+  // US bounding box (CONUS + Alaska + Hawaii + Puerto Rico)
+  const inUs = lat >= 17.5 && lat <= 72 && lon >= -179 && lon <= -64;
+  if (!inUs) return null;
+
+  const isBrowser = typeof window !== 'undefined';
+  const headers = isBrowser
+    ? undefined
+    : { 'User-Agent': 'CrimsonAtmosWeather/2.0 (https://github.com/RiHuuang/crimson-atmos-weather)' };
+
+  try {
+    const pt = await fetchJsonWithTimeout<{ properties?: { forecastHourly?: string } }>(
+      `https://api.weather.gov/points/${lat.toFixed(4)},${lon.toFixed(4)}`,
+      5500,
+      headers
+    );
+    const hourlyUrl = pt?.properties?.forecastHourly;
+    if (!hourlyUrl) return null;
+    return await fetchJsonWithTimeout<UsNwsHourlyPayload>(hourlyUrl, 6500, headers);
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promise<RawUpstreamBundle> {
-  const multiModelUrl =
+  // Split into two fast parallel calls (~1.2s + ~0.25s instead of 16s single bloated query)
+  // Request 8 days (192h) so exact forward-hour alignment (index i+1) covers all 168h of Week 1 cleanly
+  const coreMultiModelUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&hourly=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,precipitation_probability,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m` +
-    `&models=${MULTI_MODEL_FETCH_STRING}&forecast_days=7&timezone=auto`;
+    `&hourly=temperature_2m,precipitation,precipitation_probability,weather_code` +
+    `&models=${MULTI_MODEL_QUERY}&forecast_days=8&timezone=auto`;
 
+  const physicsUrl =
+    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
+    `&hourly=rain,showers,dew_point_2m,relative_humidity_2m,apparent_temperature,cloud_cover,cloud_cover_low,cloud_cover_mid,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cape` +
+    `&models=ecmwf_ifs,icon_seamless,gfs_seamless&forecast_days=8&timezone=auto`;
+
+  // 6-Center 206-Member Super-Ensemble (ECMWF IFS 50 + ECMWF AIFS AI 50 + ICON 39 + GEFS 30 + GEM 20 + UKMO 17)
   const ensembleUrl =
     `https://ensemble-api.open-meteo.com/v1/ensemble?latitude=${lat}&longitude=${lon}` +
-    `&hourly=precipitation&models=icon_seamless,gfs025,ecmwf_ifs025&forecast_days=7&timezone=auto`;
+    `&hourly=precipitation&models=ecmwf_ifs025,ecmwf_aifs025,icon_seamless,gfs025,gem_global,ukmo_global_ensemble_20km&forecast_days=8&timezone=auto`;
 
   const currentUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
     `&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,rain,weather_code,cloud_cover,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,dew_point_2m` +
-    `&minutely_15=precipitation,rain&forecast_minutely_15=24` +
-    `&daily=sunrise,sunset,uv_index_max&forecast_days=7&timezone=auto`;
+    `&minutely_15=precipitation,rain&forecast_minutely_15=28` +
+    `&daily=sunrise,sunset,uv_index_max&forecast_days=8&timezone=auto`;
 
   const aqiUrl =
     `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}` +
@@ -326,34 +399,69 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
   const metHeaders = isBrowser
     ? undefined
     : {
-        'User-Agent': 'CrimsonAtmosWeather/1.0 (https://open-meteo.com; open-source-weather-dashboard)',
+        'User-Agent': 'CrimsonAtmosWeather/2.0 (https://open-meteo.com; open-source-weather-dashboard)',
       };
 
-  const [multiRes, ensRes, currRes, aqiRes, metRes, timerRes, radarRes, histRes] = await Promise.allSettled([
-    fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(multiModelUrl, 12000),
-    fetchJsonWithTimeout<OpenMeteoEnsemblePayload>(ensembleUrl, 12000),
-    fetchJsonWithTimeout<OpenMeteoCurrentPayload>(currentUrl, 10000),
-    fetchJsonWithTimeout<OpenMeteoAirQualityPayload>(aqiUrl, 10000),
-    fetchJsonWithTimeout<MetNorwayPayload>(metNorwayUrl, 9000, metHeaders),
-    fetchJsonWithTimeout<SevenTimerPayload>(sevenTimerUrl, 3500),
-    fetchJsonWithTimeout<RainViewerPayload>(rainViewerUrl, 7000),
-    fetchHistoricalBacktest(lat, lon),
-  ]);
+  const [coreRes, physRes, ensRes, currRes, aqiRes, metRes, nwsRes, timerRes, radarRes, prevRes] =
+    await Promise.allSettled([
+      fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(coreMultiModelUrl, 20000),
+      fetchJsonWithTimeout<OpenMeteoMultiModelPayload>(physicsUrl, 16000),
+      fetchJsonWithTimeout<OpenMeteoEnsemblePayload>(ensembleUrl, 18000),
+      fetchJsonWithTimeout<OpenMeteoCurrentPayload>(currentUrl, 12000),
+      fetchJsonWithTimeout<OpenMeteoAirQualityPayload>(aqiUrl, 12000),
+      fetchJsonWithTimeout<MetNorwayPayload>(metNorwayUrl, 9000, metHeaders),
+      fetchUsNwsHourly(lat, lon),
+      // Skip 7Timer in browser since its server omits Access-Control-Allow-Origin
+      isBrowser ? Promise.resolve(null) : fetchJsonWithTimeout<SevenTimerPayload>(sevenTimerUrl, 3200),
+      fetchJsonWithTimeout<RainViewerPayload>(rainViewerUrl, 7000),
+      fetchPreviousRunsCached(lat, lon),
+    ]);
 
-  const hist = histRes.status === 'fulfilled'
-    ? histRes.value
-    : { archive: null, forecast: null, periodLabel: 'Historical archive unavailable' };
+  // Merge split core 11-model and 3-model deep physics payloads cleanly
+  let multiModel: OpenMeteoMultiModelPayload | null =
+    coreRes.status === 'fulfilled' ? coreRes.value : null;
+  const physPayload = physRes.status === 'fulfilled' ? physRes.value : null;
+  if (multiModel && physPayload?.hourly) {
+    multiModel = {
+      ...multiModel,
+      hourly: {
+        ...physPayload.hourly,
+        ...multiModel.hourly,
+      },
+    };
+  } else if (!multiModel && physPayload) {
+    multiModel = physPayload;
+  }
+
+  const currentAndNowcast = currRes.status === 'fulfilled' ? currRes.value : null;
+  const rainViewer = radarRes.status === 'fulfilled' ? radarRes.value : null;
+  const steeringWindDir = currentAndNowcast?.current?.wind_direction_10m ?? 270;
+
+  let radarNowcast = unavailableRadarTelemetry();
+  if (rainViewer) {
+    try {
+      radarNowcast = await sampleLiveRadarNowcast(lat, lon, steeringWindDir, rainViewer);
+    } catch {
+      radarNowcast = unavailableRadarTelemetry();
+    }
+  }
+
+  const prev =
+    prevRes.status === 'fulfilled'
+      ? prevRes.value
+      : { payload: null, periodLabel: 'Previous-runs archive unavailable' };
 
   return {
-    multiModel: multiRes.status === 'fulfilled' ? multiRes.value : null,
+    multiModel,
     ensemble: ensRes.status === 'fulfilled' ? ensRes.value : null,
-    currentAndNowcast: currRes.status === 'fulfilled' ? currRes.value : null,
+    currentAndNowcast,
     airQuality: aqiRes.status === 'fulfilled' ? aqiRes.value : null,
     metNorway: metRes.status === 'fulfilled' ? metRes.value : null,
+    usNws: nwsRes.status === 'fulfilled' ? nwsRes.value : null,
     sevenTimer: timerRes.status === 'fulfilled' ? timerRes.value : null,
-    rainViewer: radarRes.status === 'fulfilled' ? radarRes.value : null,
-    historicalArchive: hist.archive,
-    historicalForecast: hist.forecast,
-    backtestPeriodLabel: hist.periodLabel,
+    rainViewer,
+    radarNowcast,
+    previousRuns: prev.payload,
+    backtestPeriodLabel: prev.periodLabel,
   };
 }

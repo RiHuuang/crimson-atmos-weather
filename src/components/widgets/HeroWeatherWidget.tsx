@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
-import { CloudRain, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
+import { CloudDrizzle, CloudRain, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
 import type { FusedWeatherResponse } from '../../types/weather';
 import { AnimatedNumber } from '../motion/AnimatedNumber';
 import { AtmosphericCanvas } from '../motion/AtmosphericCanvas';
@@ -42,6 +42,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
   const alert = data.nextRainAlert;
 
   const isWillRain = alert.verdict === 'WILL_RAIN';
+  const isLikely = alert.verdict === 'LIKELY_RAIN';
   const isWatch = alert.verdict === 'RAIN_WATCH';
 
   return (
@@ -89,7 +90,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
             </span>
             <span className="h-1 w-1 rounded-full bg-[var(--accent-warm)]" />
             <span className="font-mono-num text-[11px] font-semibold text-[var(--ok-mint)]">
-              {data.backtest.overallAccuracyPct.toFixed(1)}% acc
+              {data.backtest.strictHourPrecisionPct.toFixed(0)}% lock prec.
             </span>
           </motion.div>
         </div>
@@ -140,10 +141,12 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
           transition={{ duration: 0.24, ease: EASE_OUT_EXPO }}
           className={`flex w-full items-center justify-between gap-3 rounded-2xl border px-4 py-3 text-left backdrop-blur-md cursor-pointer ${
             isWillRain
-              ? 'border-[#7CE8FF]/45 bg-[#0E2633]/60'
-              : isWatch
-                ? 'border-[#FBBF24]/40 bg-[#2C1F08]/55'
-                : 'border-[var(--border-subtle)] bg-[#1A050C]/60'
+              ? 'border-[#7CE8FF]/45 bg-[#0E2633]/65'
+              : isLikely
+                ? 'border-[#FF7A99]/45 bg-[#3B0C20]/65'
+                : isWatch
+                  ? 'border-[#FBBF24]/40 bg-[#2C1F08]/55'
+                  : 'border-[var(--border-subtle)] bg-[#1A050C]/60'
           }`}
         >
           <div className="flex items-center gap-3 min-w-0">
@@ -153,6 +156,8 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
               )}
               {isWillRain ? (
                 <CloudRain className="h-4.5 w-4.5 text-[var(--rain-ice)]" />
+              ) : isLikely ? (
+                <CloudDrizzle className="h-4.5 w-4.5 text-[#FF9DB5]" />
               ) : isWatch ? (
                 <Eye className="h-4.5 w-4.5 text-[var(--watch-amber)]" />
               ) : (
@@ -165,9 +170,11 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                   className={`text-xs font-bold uppercase tracking-[0.12em] ${
                     isWillRain
                       ? 'text-[var(--rain-ice)]'
-                      : isWatch
-                        ? 'text-[var(--watch-amber)]'
-                        : 'text-[var(--ok-mint)]'
+                      : isLikely
+                        ? 'text-[#FF9DB5]'
+                        : isWatch
+                          ? 'text-[var(--watch-amber)]'
+                          : 'text-[var(--ok-mint)]'
                   }`}
                 >
                   {alert.headline}

@@ -41,27 +41,27 @@ export const FullSourceAuditPanel: React.FC<FullSourceAuditPanelProps> = ({ data
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {[
           {
-            label: 'Verified Overall Accuracy',
+            label: 'Strict-Hour Accuracy',
             value: `${backtest.overallAccuracyPct.toFixed(1)}%`,
-            sub: `${backtest.verifiedHours}h ERA5 Backtest`,
+            sub: `${backtest.verifiedHours}h 24h-ahead backtest`,
             tone: 'text-[var(--ok-mint)]',
           },
           {
-            label: '"Will Rain" Precision',
-            value: `${backtest.rainCallPrecisionPct.toFixed(1)}%`,
-            sub: backtest.rainCallsMade > 0 ? `${backtest.rainCallsHit}/${backtest.rainCallsMade} calls hit` : 'Zero false alarms',
+            label: 'Strict "Will Rain" Precision',
+            value: `${backtest.strictHourPrecisionPct.toFixed(1)}%`,
+            sub: backtest.rainCallsMade > 0 ? `${backtest.rainCallsHit}/${backtest.rainCallsMade} exact-hour hits` : 'Strict 7-gate lock',
             tone: 'text-[var(--rain-ice)]',
           },
           {
-            label: 'Calibrated Lock Threshold',
+            label: 'Strict Lock Floor',
             value: `τ* = ${backtest.calibratedThresholdPct}%`,
-            sub: 'Auto-tuned per location',
+            sub: 'No ±1h pad · 7 physical gates',
             tone: 'text-[var(--accent-warm)]',
           },
           {
             label: 'Active Open Sources',
-            value: `${backtest.activeSourcesCount} / 15`,
-            sub: `${backtest.ensembleMemberCount || 122} EPS members`,
+            value: `${backtest.activeSourcesCount} / ${backtest.totalSourcesTracked}`,
+            sub: `${backtest.ensembleMemberCount || 206} EPS members (6 centers)`,
             tone: 'text-[var(--text-primary)]',
           },
         ].map((kpi) => (
@@ -133,7 +133,7 @@ export const FullSourceAuditPanel: React.FC<FullSourceAuditPanelProps> = ({ data
       <div className="maroon-glass overflow-hidden rounded-[28px] p-5">
         <div className="mb-3 flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] text-[var(--accent-warm)]">
           <Database className="h-4 w-4" />
-          All 15 Open-Source Meteorological Systems
+          All {backtest.totalSourcesTracked} Open-Source Meteorological Systems & Judgement Feeds
         </div>
 
         <div className="overflow-x-auto">

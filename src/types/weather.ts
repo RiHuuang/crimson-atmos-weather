@@ -1,30 +1,54 @@
 export type WeatherSourceId =
-  | 'best_match'
-  | 'ecmwf_ifs025'
+  | 'ecmwf_ifs'
   | 'ecmwf_aifs025_single'
-  | 'gfs_seamless'
   | 'icon_seamless'
+  | 'gfs_seamless'
   | 'ukmo_seamless'
-  | 'jma_seamless'
-  | 'gem_seamless'
   | 'meteofrance_seamless'
+  | 'gem_seamless'
+  | 'jma_seamless'
   | 'cma_grapes_global'
-  | 'met_norway'
-  | 'seven_timer'
   | 'knmi_seamless'
-  | 'ensemble_122'
+  | 'dmi_seamless'
+  | 'met_norway'
+  | 'us_nws'
+  | 'seven_timer'
+  | 'ensemble_206'
   | 'minutely_15'
-  | 'rainviewer_era5';
+  | 'previous_runs'
+  | 'rainviewer_radar';
 
-export type RainVerdict = 'WILL_RAIN' | 'RAIN_WATCH' | 'DRY';
+export type RainVerdict = 'WILL_RAIN' | 'LIKELY_RAIN' | 'RAIN_WATCH' | 'DRY';
 
 export type SourceCategory =
+  | 'Global NWP (1h Sharp)'
   | 'Global NWP'
   | 'AI Model'
   | 'Regional High-Res'
   | 'Independent Agency'
   | 'Super-Ensemble'
   | 'Nowcast/Radar';
+
+export type RainRegime = 'stratiform' | 'convective' | 'mixed' | 'dry';
+export type RunStability = 'locked' | 'trending_wet' | 'flip_flop' | 'unknown';
+export type RadarNowcastVerdict = 'confirmed_overhead' | 'approaching' | 'dry_veto' | 'no_coverage';
+
+export interface JudgementGate {
+  id: string;
+  label: string;
+  status: 'pass' | 'warn' | 'veto';
+  detail: string;
+}
+
+export interface RadarNowcastTelemetry {
+  coverageActive: boolean;
+  overheadDbz: number;
+  approachingDbz1h: number;
+  echoTrend: 'intensifying' | 'steady' | 'clearing' | 'dry' | 'unavailable';
+  verdict: RadarNowcastVerdict;
+  summary: string;
+  sampledAt: string | null;
+}
 
 export interface SourceReading {
   sourceId: WeatherSourceId;
@@ -34,26 +58,44 @@ export interface SourceReading {
   probPct: number | null;
   rainSignal: number | null;
   agreesRain: boolean;
+  isSharpHourly: boolean;
+  isFlatBlock: boolean;
   weatherCode: number | null;
 }
 
 export interface HourlyConsensusPoint {
   time: string;
   hourLabel: string;
+  windowLabel: string;
   dateKey: string;
   epochMs: number;
   tempC: number;
   feelsLikeC: number;
   tempMinSpreadC: number;
   tempMaxSpreadC: number;
+  dewPointC: number;
+  dewSpreadC: number;
+  cloudLowMidPct: number;
+  cape: number;
+  convectiveFraction: number;
   precipMm: number;
   precipP10Mm: number;
+  precipP25Mm: number;
+  precipP50Mm: number;
   precipP90Mm: number;
   consensusRainProb: number;
   ensembleRainProb: number | null;
   rainVerdict: RainVerdict;
+  regime: RainRegime;
+  runStability: RunStability;
+  radarVerdict: RadarNowcastVerdict | null;
+  judgementScore: number;
+  judgementGates: JudgementGate[];
+  judgementReason: string;
   modelsAgreeingRain: number;
   totalActiveModels: number;
+  sharpModelsAgreeing: number;
+  sharpModelsTotal: number;
   perSourceBreakdown: SourceReading[];
   weatherCode: number;
   humidity: number;
@@ -69,6 +111,7 @@ export interface HourlyConsensusPoint {
 export interface Minutely15Point {
   time: string;
   timeLabel: string;
+  windowLabel: string;
   precipMm: number;
   isRaining: boolean;
 }
@@ -82,6 +125,7 @@ export interface DailyConsensusPoint {
   precipSumMm: number;
   maxRainProb: number;
   peakRainHour: string;
+  peakRainWindow: string;
   peakRainEpochMs: number;
   rainVerdict: RainVerdict;
   agreeingSourcesCount: number;
@@ -113,12 +157,15 @@ export interface BacktestAuditSummary {
   verifiedHours: number;
   overallAccuracyPct: number;
   rainCallPrecisionPct: number;
+  strictHourPrecisionPct: number;
   rainCallsMade: number;
   rainCallsHit: number;
   calibratedThresholdPct: number;
   backtestPeriodLabel: string;
+  evalMethod: string;
   ensembleMemberCount: number;
   activeSourcesCount: number;
+  totalSourcesTracked: number;
   isCalibratedFromArchive: boolean;
 }
 
@@ -127,6 +174,7 @@ export interface NextRainAlert {
   headline: string;
   subline: string;
   targetHourLabel: string | null;
+  targetWindowLabel: string | null;
   targetDateKey: string | null;
   targetEpochMs: number | null;
   consensusRainProb: number;
@@ -134,6 +182,7 @@ export interface NextRainAlert {
   modelsAgreeing: number;
   totalModels: number;
   ensemblePct: number | null;
+  judgementReason: string;
 }
 
 export interface RadarFrame {
@@ -191,6 +240,7 @@ export interface FusedWeatherResponse {
   sourcesAudit: SourceSkillAudit[];
   backtest: BacktestAuditSummary;
   radar: RadarMetadata;
+  radarNowcast: RadarNowcastTelemetry;
 }
 
 export interface GeocodeResult {
