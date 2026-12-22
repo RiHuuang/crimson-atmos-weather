@@ -13,7 +13,13 @@ import {
   ShieldX,
   XCircle,
 } from 'lucide-react';
-import type { FusedWeatherResponse, HourlyConsensusPoint } from '../../types/weather';
+import type { CostLossProfile, FusedWeatherResponse, HourlyConsensusPoint } from '../../types/weather';
+import { COST_LOSS_PRESETS, evaluateSelectiveVerdict } from '../../../server/atmosphericPhysics';
+import {
+  getLocalVerificationStats,
+  recordGroundTruthReport,
+  type GroundTruthCategory,
+} from '../../lib/groundTruthKalman';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
 import { EASE_BACK_OUT, EASE_IN_OUT_QUINT, EASE_OUT_EXPO, type MotionFeelId } from '../../lib/motionPresets';
 import { formatTemp } from '../../lib/weatherUtils';
@@ -25,6 +31,7 @@ interface PinpointRainClockWidgetProps {
   onSelectHour: (pt: HourlyConsensusPoint) => void;
   tempUnit: 'C' | 'F';
   motionFeel: MotionFeelId;
+  costLossProfile?: CostLossProfile;
   spanClass?: string;
   onExpand?: () => void;
 }
@@ -36,6 +43,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
   onSelectHour,
   tempUnit,
   motionFeel,
+  costLossProfile = 'commute',
   spanClass = 'md:col-span-2 lg:col-span-2',
   onExpand,
 }) => {
@@ -62,6 +70,54 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
   const radar = data.radarNowcast;
   const backupObs = data.backupObservations;
   const [showDecoder, setShowDecoder] = useState(false);
+  const [localStats, setLocalStats] = useState(() =>
+    getLocalVerificationStats(data.location.latitude, data.location.longitude)
+  );
+  const [justReported, setJustReported] = useState<GroundTruthCategory | null>(null);
+
+  const isCurrentHourSelected = useMemo(() => {
+    const nowHourMs = Math.floor(Date.now() / 3600_000) * 3600_000;
+    return activeHour ? Math.abs(activeHour.epochMs - nowHourMs) <= 3600_000 : false;
+  }, [activeHour]);
+
+  const kalmanAdjustedProb = useMemo(() => {
+    if (!activeHour) return 0;
+    const rawP = activeHour.consensusRainProb;
+    if (!isCurrentHourSelected || localStats.totalReports === 0) return rawP;
+    return Math.max(0, Math.min(99, rawP + localStats.biasOffsetPct));
+  }, [activeHour, isCurrentHourSelected, localStats]);
+
+  const selectiveDecision = useMemo(() => {
+    if (!activeHour) return null;
+    const hasLiveConfirm =
+      activeHour.rainVerdict === 'WILL_RAIN' &&
+      activeHour.judgementGates.some(
+        (g) => (g.id === 'radar' || g.id === 'metar' || g.id === 'bmkg_cap') && g.status === 'pass'
+      );
+    return evaluateSelectiveVerdict(
+      kalmanAdjustedProb,
+      activeHour.vicinityRainProb,
+      activeHour.rainVerdict,
+      costLossProfile,
+      hasLiveConfirm
+    );
+  }, [activeHour, kalmanAdjustedProb, costLossProfile]);
+
+  const handleGroundTruthTap = (cat: GroundTruthCategory) => {
+    if (!activeHour) return;
+    const updated = recordGroundTruthReport({
+      lat: data.location.latitude,
+      lon: data.location.longitude,
+      locationName: data.location.name,
+      issuedProbPct: activeHour.consensusRainProb,
+      issuedMm: activeHour.precipMm,
+      issuedVerdict: activeHour.rainVerdict,
+      observed: cat,
+    });
+    setLocalStats(updated);
+    setJustReported(cat);
+    setTimeout(() => setJustReported(null), 2600);
+  };
 
   return (
     <InteractiveWidgetCard
@@ -135,8 +191,8 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                   <span className="font-mono-num font-semibold text-[var(--accent-warm)]">
                     {formatTemp(activeHour.tempC, tempUnit, 0)}
                   </span>
-                  <span className="rounded-full bg-[#7CE8FF]/15 px-2 py-0.5 font-mono-num font-bold text-[var(--rain-ice)]" title="Probability rain hits your exact street">
-                    Exact {activeHour.consensusRainProb}%
+                  <span className="rounded-full bg-[#7CE8FF]/15 px-2 py-0.5 font-mono-num font-bold text-[var(--rain-ice)]" title="Probability rain hits your exact street (with local Kalman bias when applicable)">
+                    Exact {kalmanAdjustedProb}%
                   </span>
                   {activeHour.vicinityRainProb >= 30 && (
                     <span className="rounded-full border border-[#FF7A99]/35 bg-[#FF7A99]/10 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#FFB4C6]" title="Storm risk within ±11 km surrounding your pin">
@@ -153,6 +209,68 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
               <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-primary)]/90">
                 {activeHour.judgementReason}
               </p>
+
+              {/* Chow 3-State Selective Classification & Cost–Loss Guidance */}
+              {selectiveDecision && (
+                <div
+                  className={`mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[10px] ${
+                    selectiveDecision.state === 'DEFINITE_RAIN'
+                      ? 'border-[#7CE8FF]/40 bg-[#0C2634]/65 text-[#DFF9FF]'
+                      : selectiveDecision.state === 'DEFINITE_DRY'
+                        ? 'border-[#5EF2B6]/35 bg-[#0A291F]/55 text-[#D7FCEC]'
+                        : 'border-[#FBBF24]/35 bg-[#2A1C07]/65 text-[#FEF3C7]'
+                  }`}
+                >
+                  <span className="font-bold tracking-wider">
+                    3-STATE ({COST_LOSS_PRESETS[costLossProfile].shortLabel.toUpperCase()}): {selectiveDecision.label}
+                  </span>
+                  <span className="opacity-90">{selectiveDecision.guidance}</span>
+                </div>
+              )}
+
+              {/* CSGD 3-Tier Intensity Probabilities + Yr.no-Style Uncertainty Range Bar */}
+              <div className="mt-2 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/65 p-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px]">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-[var(--text-muted)]">CSGD Tiers:</span>
+                    <span className="font-mono-num text-[var(--accent-warm)]" title="Probability of wet-skin drizzle onset >= 0.05 mm/h">
+                      Drizzle ≥0.05mm: <strong>{activeHour.csgd.drizzleOnsetProbPct}%</strong>
+                    </span>
+                    <span className="font-mono-num text-[var(--rain-ice)]" title="Probability of WMO/NWS measurable rain >= 0.254 mm/h">
+                      Rain ≥0.25mm: <strong>{activeHour.csgd.measurableRainProbPct}%</strong>
+                    </span>
+                    <span className="font-mono-num text-[#FF9DB5]" title="Probability of moderate-to-heavy downpour >= 2.5 mm/h">
+                      Heavy ≥2.5mm: <strong>{activeHour.csgd.heavyRainProbPct}%</strong>
+                    </span>
+                  </div>
+                  <span className="font-mono-num text-[var(--text-muted)]">
+                    Yr-Range p25–p75: {activeHour.precipP25Mm.toFixed(1)}–{activeHour.precipP75Mm.toFixed(1)} mm
+                  </span>
+                </div>
+                {/* Translucent p10-p90 outer + p25-p75 inner rainfall bar */}
+                {(() => {
+                  const scaleMax = Math.max(4, activeHour.precipP90Mm * 1.15);
+                  const pct = (v: number) => Math.min(100, (v / scaleMax) * 100);
+                  return (
+                    <div className="relative mt-1.5 h-2 w-full overflow-hidden rounded-full bg-white/[0.06]">
+                      <div
+                        className="absolute top-0 bottom-0 rounded-full bg-[#7CE8FF]/25"
+                        style={{
+                          left: `${pct(activeHour.precipP10Mm)}%`,
+                          width: `${Math.max(2, pct(activeHour.precipP90Mm) - pct(activeHour.precipP10Mm))}%`,
+                        }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 rounded-full bg-[#7CE8FF]/70"
+                        style={{
+                          left: `${pct(activeHour.precipP25Mm)}%`,
+                          width: `${Math.max(2, pct(activeHour.precipP75Mm) - pct(activeHour.precipP25Mm))}%`,
+                        }}
+                      />
+                    </div>
+                  );
+                })()}
+              </div>
 
               {/* 7-Gate Judgement Scorecard Pills */}
               <div className="mt-2.5 grid grid-cols-1 gap-1.5 sm:grid-cols-2">
@@ -296,6 +414,43 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
               Jump to 18:00–18:59
             </button>
           )}
+        </div>
+
+        {/* mPING-Style One-Tap Ground-Truth Check-In & Local Kalman Calibration */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[#16050B]/70 px-3 py-2 text-[10px]">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="font-semibold text-[var(--text-secondary)]">
+              Real-world check-in (mPING):
+            </span>
+            {(
+              [
+                { id: 'dry', label: 'Dry' },
+                { id: 'drizzle', label: 'Drizzle' },
+                { id: 'rain', label: 'Rain' },
+                { id: 'heavy', label: 'Heavy' },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => handleGroundTruthTap(opt.id)}
+                className={`rounded-full border px-2 py-0.5 font-semibold transition cursor-pointer ${
+                  justReported === opt.id
+                    ? 'border-[#5EF2B6]/60 bg-[#5EF2B6]/20 text-[var(--ok-mint)]'
+                    : 'border-[var(--border-subtle)] bg-white/[0.04] text-[var(--text-primary)] hover:border-[var(--border-strong)]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <span className="font-mono-num text-[9.5px] text-[var(--text-muted)]">
+            {justReported
+              ? `Saved "${justReported}" → Kalman updated!`
+              : localStats.totalReports > 0
+                ? `Kalman bias ${localStats.biasOffsetPct >= 0 ? '+' : ''}${localStats.biasOffsetPct}% · ${localStats.totalReports} reports · Brier ${localStats.brierScore ?? '--'}`
+                : 'Tap what you see outside to train local Kalman bias'}
+          </span>
         </div>
 
         {/* 24-Hour Interactive Probability Bars */}

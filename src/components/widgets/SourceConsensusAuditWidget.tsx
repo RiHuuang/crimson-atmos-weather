@@ -145,14 +145,14 @@ export const SourceConsensusAuditWidget: React.FC<SourceConsensusAuditWidgetProp
             ))}
           </div>
 
-          <div className="flex flex-wrap items-center gap-3 pt-1 text-[10px] text-[var(--text-muted)]">
+          <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[10px] text-[var(--text-muted)]">
             <span className="inline-flex items-center gap-1">
               <Sparkles className="h-3 w-3 text-[var(--accent-warm)]" />
-              {backtest.ensembleMemberCount || 206} perturbed ensemble members (6 centers)
+              {backtest.ensembleMemberCount || 206}-EPS · {backtest.activeSourcesCount}/{backtest.totalSourcesTracked} online
             </span>
-            <span className="inline-flex items-center gap-1">
-              <Activity className="h-3 w-3 text-[var(--rain-ice)]" />
-              {backtest.activeSourcesCount}/{backtest.totalSourcesTracked} sources online
+            <span className="inline-flex items-center gap-1 font-mono-num text-[var(--rain-ice)]">
+              <Activity className="h-3 w-3" />
+              FAR {backtest.farPct}% · CSI {backtest.csiPct}% · BSS {backtest.brierSkillScorePct}% · CRPS {backtest.meanCrpsMm}mm
             </span>
           </div>
         </div>

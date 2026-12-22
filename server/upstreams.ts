@@ -439,7 +439,7 @@ export async function fetchAllWeatherUpstreams(lat: number, lon: number): Promis
 
   const physicsUrl =
     `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}` +
-    `&hourly=rain,showers,dew_point_2m,relative_humidity_2m,apparent_temperature,cloud_cover,cloud_cover_low,cloud_cover_mid,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cape` +
+    `&hourly=rain,showers,dew_point_2m,relative_humidity_2m,apparent_temperature,cloud_cover,cloud_cover_low,cloud_cover_mid,pressure_msl,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cape,convective_inhibition,freezing_level_height` +
     `&models=ecmwf_ifs,icon_seamless,gfs_seamless&forecast_days=8&timezone=auto`;
 
   // 6-Center 206-Member Super-Ensemble (ECMWF IFS 50 + ECMWF AIFS AI 50 + ICON 39 + GEFS 30 + GEM 20 + UKMO 17)

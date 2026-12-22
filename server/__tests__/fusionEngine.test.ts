@@ -23,6 +23,12 @@ import {
   parseMetarObservation,
   pointInPolygon,
 } from '../backupObservations.js';
+import {
+  computeRompsLcl,
+  evaluateSelectiveVerdict,
+  fitCsgdFromEnsemble,
+} from '../atmosphericPhysics.js';
+import { stepKalmanBias } from '../../src/lib/groundTruthKalman.js';
 import type { PreviousRunsPayload, RawUpstreamBundle } from '../upstreams.js';
 
 function makeHourlyTimes(hours = 192, startIso = '2026-12-21T00:00'): string[] {
@@ -215,6 +221,9 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
           steeringSpeedKmh: 18,
           steeringFromDeg: 225,
           rainEtaMinutes: null,
+          opticalFlowSpeedKmh: null,
+          opticalFlowToDeg: null,
+          motionSource: '700_850hpa',
           echoTrend: 'dry',
           verdict: 'dry_veto',
           summary: 'Live Doppler radar online — sky echo-free',
@@ -251,6 +260,9 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
           steeringSpeedKmh: 24,
           steeringFromDeg: 225,
           rainEtaMinutes: 0,
+          opticalFlowSpeedKmh: null,
+          opticalFlowToDeg: null,
+          motionSource: '700_850hpa',
           echoTrend: 'steady',
           verdict: 'confirmed_overhead',
           summary: 'Active rain overhead (35 dBZ)',
@@ -823,6 +835,9 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
           steeringSpeedKmh: 20,
           steeringFromDeg: 225,
           rainEtaMinutes: 0,
+          opticalFlowSpeedKmh: null,
+          opticalFlowToDeg: null,
+          motionSource: '700_850hpa',
           echoTrend: 'intensifying',
           verdict: 'confirmed_overhead',
           summary: 'Active rain overhead (35 dBZ)',
@@ -899,5 +914,146 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
     expect(dryMidAir.hourly[12].consensusRainProb).toBeLessThan(moist.hourly[12].consensusRainProb);
     expect(dryMidAir.hourly[12].kinematics.rh700Pct).toBe(38);
     expect(dryMidAir.hourly[12].kinematics.cloudVectorLabel).toBe('SW → NE · 19 km/h');
+  });
+
+  it('matches Romps (2017) exact analytical LCL benchmarks within <= 5 m across tropical, midlatitude, and arid regimes', () => {
+    const bekasi = computeRompsLcl(33.0, 75, 1008);
+    expect(Math.abs(bekasi.zLclM - 658)).toBeLessThanOrEqual(3);
+    expect(Math.abs(bekasi.tLclC - 26.71)).toBeLessThanOrEqual(0.1);
+    expect(Math.abs(bekasi.pLclHpa - 936.9)).toBeLessThanOrEqual(0.5);
+
+    const midlat = computeRompsLcl(20.0, 60, 1013.25);
+    expect(Math.abs(midlat.zLclM - 1012.5)).toBeLessThanOrEqual(3);
+
+    const arid = computeRompsLcl(30.0, 20, 1005);
+    expect(Math.abs(arid.zLclM - 3157.1)).toBeLessThanOrEqual(5);
+  });
+
+  it('fits Censored Shifted Gamma Distribution (CSGD) monotonically across dry, mixed, and heavy ensembles', () => {
+    const dryEns = Array.from({ length: 100 }, () => 0);
+    const cDry = fitCsgdFromEnsemble(dryEns, 0);
+    expect(cDry.dryProbPct).toBeGreaterThanOrEqual(95);
+    expect(cDry.measurableRainProbPct).toBeLessThanOrEqual(2);
+    expect(cDry.heavyRainProbPct).toBe(0);
+
+    // Mixed convective ensemble (40% dry, 45% moderate 0.5-2mm, 15% heavy 3-6mm)
+    const mixedEns = [
+      ...Array.from({ length: 40 }, () => 0),
+      ...Array.from({ length: 45 }, (_, i) => 0.4 + (i / 45) * 1.6),
+      ...Array.from({ length: 15 }, (_, i) => 2.8 + (i / 15) * 3.2),
+    ];
+    const cMix = fitCsgdFromEnsemble(mixedEns, 0.9);
+    expect(cMix.drizzleOnsetProbPct).toBeGreaterThanOrEqual(cMix.measurableRainProbPct);
+    expect(cMix.measurableRainProbPct).toBeGreaterThanOrEqual(cMix.heavyRainProbPct);
+    expect(cMix.measurableRainProbPct).toBeGreaterThan(35);
+    expect(cMix.heavyRainProbPct).toBeGreaterThan(5);
+    expect(Number.isFinite(cMix.shapeK)).toBe(true);
+
+    const heavyEns = Array.from({ length: 100 }, (_, i) => 3.0 + (i / 100) * 8.0);
+    const cHeavy = fitCsgdFromEnsemble(heavyEns, 6.0);
+    expect(cHeavy.measurableRainProbPct).toBeGreaterThanOrEqual(90);
+    expect(cHeavy.heavyRainProbPct).toBeGreaterThanOrEqual(65);
+  });
+
+  it('applies Chow 3-state selective classification across Strict, Commute, and Outdoor Cost–Loss presets', () => {
+    // Cisauk 12:00-style uncertain 65% LIKELY_RAIN
+    const strictMid = evaluateSelectiveVerdict(65, 85, 'LIKELY_RAIN', 'strict', false);
+    expect(strictMid.state).toBe('UNCERTAIN_ABSTAIN');
+    expect(strictMid.shouldAct).toBe(false);
+
+    const outdoorMid = evaluateSelectiveVerdict(65, 85, 'LIKELY_RAIN', 'outdoor', false);
+    expect(outdoorMid.state).toBe('DEFINITE_RAIN');
+    expect(outdoorMid.shouldAct).toBe(true);
+
+    // Strict definite rain lock (92% WILL_RAIN) & definite dry lock (4% DRY)
+    expect(evaluateSelectiveVerdict(92, 95, 'WILL_RAIN', 'strict', true).state).toBe('DEFINITE_RAIN');
+    expect(evaluateSelectiveVerdict(4, 0, 'DRY', 'strict', false).state).toBe('DEFINITE_DRY');
+  });
+
+  it('computes strictly proper verification metrics (POD/FAR/CSI/ETS/FB/Brier/BSS/CRPS) and applies CIN cap suppression', () => {
+    const startMs = Date.now() - 8 * 86400_000;
+    const times = Array.from({ length: 180 }, (_, i) =>
+      new Date(startMs + i * 3600_000).toISOString().slice(0, 16)
+    );
+    const prevHourly: Record<string, (number | null)[] | string[]> = { time: times };
+    for (const m of ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless', 'meteofrance_seamless']) {
+      const wet = times.map((_, i) => (i % 10 === 4 ? 2.8 : 0));
+      prevHourly[`precipitation_${m}`] = wet;
+      prevHourly[`precipitation_previous_day1_${m}`] = wet;
+      prevHourly[`precipitation_previous_day2_${m}`] = wet;
+      prevHourly[`temperature_2m_${m}`] = times.map(() => 26);
+      prevHourly[`temperature_2m_previous_day1_${m}`] = times.map(() => 26.3);
+    }
+    const cal = calibrateFromPreviousRuns({ hourly: prevHourly } as PreviousRunsPayload, '10d proper');
+    expect(cal.summary.podPct).toBeGreaterThanOrEqual(90);
+    expect(cal.summary.farPct).toBeLessThanOrEqual(5);
+    expect(cal.summary.csiPct).toBeGreaterThanOrEqual(90);
+    expect(cal.summary.etsPct).toBeGreaterThanOrEqual(85);
+    expect(cal.summary.frequencyBias).toBeCloseTo(1.0, 1);
+    expect(cal.summary.brierScore).toBeLessThan(0.05);
+    expect(cal.summary.brierSkillScorePct).toBeGreaterThan(50);
+    expect(cal.summary.meanCrpsMm).toBeLessThan(0.1);
+
+    // CIN cap suppression check (CIN = 180 J/kg suppresses convective afternoon shower)
+    const fTimes = makeHourlyTimes(48);
+    const makeCinRun = (cinVal: number) =>
+      fuseWeatherSources(
+        {
+          multiModel: {
+            latitude: -6.2383,
+            longitude: 106.9756,
+            timezone: 'UTC',
+            utc_offset_seconds: 0,
+            hourly: {
+              time: fTimes,
+              temperature_2m_ecmwf_ifs: fTimes.map(() => 31),
+              dew_point_2m_ecmwf_ifs: fTimes.map(() => 25),
+              relative_humidity_2m_ecmwf_ifs: fTimes.map(() => 72),
+              cloud_cover_low_ecmwf_ifs: fTimes.map(() => 65),
+              cloud_cover_mid_ecmwf_ifs: fTimes.map(() => 60),
+              precipitation_ecmwf_ifs: fTimes.map(() => 0.7),
+              cape_ecmwf_ifs: fTimes.map(() => 900),
+              convective_inhibition_ecmwf_ifs: fTimes.map(() => cinVal),
+            },
+          },
+          ensemble: null,
+          currentAndNowcast: null,
+          airQuality: null,
+          metNorway: null,
+          bmkg: null,
+          usNws: null,
+          sevenTimer: null,
+          rainViewer: null,
+          radarNowcast: unavailableRadarTelemetry(),
+          spatialRing: null,
+          upperAir: null,
+          backupObservations: emptyBackupObservations(false),
+          previousRuns: null,
+          backtestPeriodLabel: 'CIN fixture',
+        },
+        { name: 'Bekasi', country: 'Indonesia', latitude: -6.2383, longitude: 106.9756 }
+      );
+    const uncapped = makeCinRun(10);
+    const capped = makeCinRun(180);
+    expect(capped.hourly[12].consensusRainProb).toBeLessThan(uncapped.hourly[12].consensusRainProb);
+    expect(capped.hourly[12].kinematics.microphysicsRegime).toBe('capped_cin');
+  });
+
+  it('updates 1D recursive Kalman local bias cleanly on ground-truth reports', () => {
+    let state = { biasOffset: 0, variance: 0.05, reportCount: 0, updatedAtMs: 0 };
+    // Three false alarms (issued 70%, observed dry 0%) -> negative bias correction
+    for (let k = 0; k < 3; k++) {
+      state = stepKalmanBias(state, 0 - 0.7);
+    }
+    expect(state.biasOffset).toBeLessThan(-0.1);
+    expect(state.biasOffset).toBeGreaterThanOrEqual(-0.18);
+    expect(state.variance).toBeLessThan(0.05);
+
+    // Five missed rainstorms (issued 20%, observed rain 100%) -> shifts positive
+    for (let k = 0; k < 5; k++) {
+      state = stepKalmanBias(state, 1.0 - 0.2);
+    }
+    expect(state.biasOffset).toBeGreaterThan(0.05);
+    expect(state.biasOffset).toBeLessThanOrEqual(0.18);
   });
 });

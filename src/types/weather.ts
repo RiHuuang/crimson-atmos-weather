@@ -24,6 +24,23 @@ export type WeatherSourceId =
   | 'upper_air_steering';
 
 export type RainVerdict = 'WILL_RAIN' | 'LIKELY_RAIN' | 'RAIN_WATCH' | 'DRY';
+export type CostLossProfile = 'strict' | 'commute' | 'outdoor';
+export type SelectiveVerdict = 'DEFINITE_RAIN' | 'UNCERTAIN_ABSTAIN' | 'DEFINITE_DRY';
+export type MicrophysicsRegime =
+  | 'warm_coalescence'
+  | 'mixed_wbf_convective'
+  | 'capped_cin'
+  | 'dry_stable';
+
+export interface CsgdCalibration {
+  dryProbPct: number;
+  drizzleOnsetProbPct: number;
+  measurableRainProbPct: number;
+  heavyRainProbPct: number;
+  shapeK: number;
+  scaleTheta: number;
+  shiftDelta: number;
+}
 
 export type SourceCategory =
   | 'Global NWP (1h Sharp)'
@@ -54,6 +71,9 @@ export interface RadarNowcastTelemetry {
   steeringSpeedKmh: number;
   steeringFromDeg: number;
   rainEtaMinutes: number | null;
+  opticalFlowSpeedKmh: number | null;
+  opticalFlowToDeg: number | null;
+  motionSource: 'radar_optical_flow' | '700_850hpa';
   echoTrend: 'intensifying' | 'steady' | 'clearing' | 'dry' | 'unavailable';
   verdict: RadarNowcastVerdict;
   summary: string;
@@ -69,6 +89,11 @@ export interface AtmosphericKinematics {
   airConvergence1e5: number;
   airMotionState: 'converging_rising' | 'neutral' | 'diverging_sinking';
   cloudBaseLclM: number;
+  lclTempC: number;
+  lclPressureHpa: number;
+  cin: number;
+  freezingLevelM: number | null;
+  microphysicsRegime: MicrophysicsRegime;
   rh850Pct: number | null;
   rh700Pct: number | null;
   lapseRate850To700C: number | null;
@@ -148,11 +173,14 @@ export interface HourlyConsensusPoint {
   precipP10Mm: number;
   precipP25Mm: number;
   precipP50Mm: number;
+  precipP75Mm: number;
   precipP90Mm: number;
+  csgd: CsgdCalibration;
   consensusRainProb: number;
   vicinityRainProb: number;
   ensembleRainProb: number | null;
   rainVerdict: RainVerdict;
+  selectiveVerdict: SelectiveVerdict;
   regime: RainRegime;
   runStability: RunStability;
   radarVerdict: RadarNowcastVerdict | null;
@@ -230,6 +258,14 @@ export interface BacktestAuditSummary {
   strictHourPrecisionPct: number;
   rainCallsMade: number;
   rainCallsHit: number;
+  podPct: number;
+  farPct: number;
+  csiPct: number;
+  etsPct: number;
+  frequencyBias: number;
+  brierScore: number;
+  brierSkillScorePct: number;
+  meanCrpsMm: number;
   calibratedThresholdPct: number;
   backtestPeriodLabel: string;
   evalMethod: string;

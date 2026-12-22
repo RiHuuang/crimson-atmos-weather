@@ -25,11 +25,13 @@ import {
 } from './lib/weatherService';
 import { MobileDownloadModal } from './components/widgets/MobileDownloadModal';
 import type {
+  CostLossProfile,
   DailyConsensusPoint,
   FusedWeatherResponse,
   GeocodeResult,
   HourlyConsensusPoint,
 } from './types/weather';
+import { COST_LOSS_PRESETS } from '../server/atmosphericPhysics';
 import {
   EASE_IN_ACCEL,
   EASE_IN_OUT_QUINT,
@@ -127,6 +129,10 @@ export default function App() {
   const [windUnit, setWindUnit] = useState<'kmh' | 'mph'>(() =>
     localStorage.getItem('crimson-wind') === 'mph' ? 'mph' : 'kmh'
   );
+  const [costLossProfile, setCostLossProfile] = useState<CostLossProfile>(() => {
+    const saved = localStorage.getItem('crimson-cost-loss');
+    return saved === 'strict' || saved === 'outdoor' ? saved : 'commute';
+  });
   const [visibleWidgets, setVisibleWidgets] = useState<Record<string, boolean>>(() => {
     try {
       const saved = localStorage.getItem('crimson-visible-widgets');
@@ -206,6 +212,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('crimson-wind', windUnit);
   }, [windUnit]);
+
+  useEffect(() => {
+    localStorage.setItem('crimson-cost-loss', costLossProfile);
+  }, [costLossProfile]);
 
   useEffect(() => {
     localStorage.setItem('crimson-visible-widgets', JSON.stringify(visibleWidgets));
@@ -612,25 +622,55 @@ export default function App() {
           </div>
         </motion.header>
 
-        {/* Quick Preset City Strip */}
-        <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-          {PRESET_CITIES.map((city) => {
-            const active = selectedCity.name.toLowerCase() === city.name.toLowerCase();
-            return (
-              <button
-                key={city.name}
-                type="button"
-                onClick={() => handleChooseCity(city)}
-                className={`shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition-all cursor-pointer ${
-                  active
-                    ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)]/80 text-[#FFF3EE]'
-                    : 'border-[var(--border-subtle)] bg-[#19050B]/60 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                }`}
-              >
-                {city.name}
-              </button>
-            );
-          })}
+        {/* Quick Preset City Strip + Richardson Cost–Loss Tolerance Switcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
+          <div className="flex items-center gap-2 overflow-x-auto">
+            {PRESET_CITIES.map((city) => {
+              const active = selectedCity.name.toLowerCase() === city.name.toLowerCase();
+              return (
+                <button
+                  key={city.name}
+                  type="button"
+                  onClick={() => handleChooseCity(city)}
+                  className={`shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition-all cursor-pointer ${
+                    active
+                      ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)]/80 text-[#FFF3EE]'
+                      : 'border-[var(--border-subtle)] bg-[#19050B]/60 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {city.name}
+                </button>
+              );
+            })}
+          </div>
+
+          <div
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[#19050B]/75 p-0.5 text-[10px]"
+            title="Richardson Cost–Loss (C/L) alert tolerance & 3-state abstention mode"
+          >
+            <span className="px-2 font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+              Mode:
+            </span>
+            {(['strict', 'commute', 'outdoor'] as const).map((mode) => {
+              const cfg = COST_LOSS_PRESETS[mode];
+              const on = costLossProfile === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setCostLossProfile(mode)}
+                  title={cfg.description}
+                  className={`rounded-full px-2.5 py-0.5 font-semibold transition cursor-pointer ${
+                    on
+                      ? 'bg-[var(--maroon-primary)] text-[#FFF3EE]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                  }`}
+                >
+                  {cfg.shortLabel}
+                </button>
+              );
+            })}
+          </div>
         </div>
 
         {/* Error Banner */}
@@ -680,6 +720,7 @@ export default function App() {
                     onSelectHour={handleSelectHour}
                     tempUnit={tempUnit}
                     motionFeel={motionFeel}
+                    costLossProfile={costLossProfile}
                     onExpand={() => setExpandedWidget('rainClock')}
                   />
                 )}
@@ -709,6 +750,7 @@ export default function App() {
                     data={weather}
                     selectedEpochMs={selectedEpochMs}
                     motionFeel={motionFeel}
+                    costLossProfile={costLossProfile}
                     onExpand={() => setExpandedWidget('physics')}
                   />
                 )}
@@ -779,13 +821,18 @@ export default function App() {
           </AnimatePresence>
         )}
 
-        {/* Footer Attribution */}
-        <footer className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
-          <span>
-            West Java focus: Official BMKG (32 adm4 stations) + ECMWF 9km HRES, ECMWF AIFS AI, DWD ICON, NOAA GFS/HRRR, UKMO, Météo-France AROME, KNMI, DMI, GEM, JMA, CMA, MET Norway, 206-Member 6-Center EPS, Previous-Runs Stability & Live RainViewer Doppler dBZ.
-          </span>
-          <span className="font-mono-num">
-            {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
+        {/* Footer Attribution & Official Severe-Warning Compliance (WMO / BMKG) */}
+        <footer className="mt-2 flex flex-col gap-1 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span>
+              v2.4 Engine: Romps (2017) LCL · CSGD EMOS · 3-State Cost–Loss · 700–850 hPa Steering + Optical-Flow Doppler · Official BMKG (32 adm4 + CAP 1.2) + 206-EPS + 11 Global NWP + MET Norway + METAR.
+            </span>
+            <span className="font-mono-num">
+              {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
+            </span>
+          </div>
+          <span className="text-[9.5px] opacity-80">
+            Official Severe-Warning Compliance: Probabilistic forecasts complement and do not replace official life-and-property severe weather warnings issued by BMKG, NWS, or national meteorological authorities.
           </span>
         </footer>
       </div>
@@ -831,6 +878,7 @@ export default function App() {
                   onSelectHour={handleSelectHour}
                   tempUnit={tempUnit}
                   motionFeel={motionFeel}
+                  costLossProfile={costLossProfile}
                   spanClass=""
                 />
               )}
@@ -864,6 +912,7 @@ export default function App() {
                   data={weather}
                   selectedEpochMs={selectedEpochMs}
                   motionFeel={motionFeel}
+                  costLossProfile={costLossProfile}
                   spanClass=""
                 />
               )}

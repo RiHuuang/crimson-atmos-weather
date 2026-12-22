@@ -77,6 +77,35 @@ export const FullSourceAuditPanel: React.FC<FullSourceAuditPanelProps> = ({ data
         ))}
       </div>
 
+      {/* Strictly Proper Scientific Verification Scorecard (POD, FAR, CSI, ETS, FB, Brier, BSS, CRPS) */}
+      <div className="maroon-glass rounded-[24px] p-4">
+        <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-[10px] font-bold uppercase tracking-[0.14em] text-[var(--accent-warm)]">
+            Strictly Proper Verification Harness (24h-Ahead Archive · No Vanity % Correct)
+          </span>
+          <span className="font-mono-num text-[10px] text-[var(--text-muted)]">
+            Ideal Freq. Bias ≈ 1.0 · Lower Brier & CRPS = Better
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-8">
+          {[
+            { k: 'POD (Hit Rate)', v: `${backtest.podPct.toFixed(1)}%`, tone: 'text-[var(--ok-mint)]' },
+            { k: 'FAR (False Alarm)', v: `${backtest.farPct.toFixed(1)}%`, tone: backtest.farPct <= 15 ? 'text-[var(--ok-mint)]' : 'text-[#FF9DB5]' },
+            { k: 'CSI (Threat)', v: `${backtest.csiPct.toFixed(1)}%`, tone: 'text-[var(--rain-ice)]' },
+            { k: 'ETS (Equitable)', v: `${backtest.etsPct.toFixed(1)}%`, tone: 'text-[var(--rain-ice)]' },
+            { k: 'Freq. Bias (FB)', v: `${backtest.frequencyBias.toFixed(2)}`, tone: 'text-[var(--accent-warm)]' },
+            { k: 'Brier Score', v: `${backtest.brierScore.toFixed(3)}`, tone: 'text-[var(--text-primary)]' },
+            { k: 'Brier Skill (BSS)', v: `${backtest.brierSkillScorePct.toFixed(1)}%`, tone: 'text-[var(--ok-mint)]' },
+            { k: 'Mean CRPS', v: `${backtest.meanCrpsMm.toFixed(3)} mm`, tone: 'text-[var(--accent-warm)]' },
+          ].map((m) => (
+            <div key={m.k} className="rounded-2xl border border-[var(--border-subtle)] bg-[#14040A]/65 px-3 py-2">
+              <div className="text-[9px] uppercase tracking-wider text-[var(--text-muted)]">{m.k}</div>
+              <div className={`font-mono-num mt-0.5 text-sm font-bold ${m.tone}`}>{m.v}</div>
+            </div>
+          ))}
+        </div>
+      </div>
+
       {/* Multi-Model Temperature Spread Envelope */}
       <div className="maroon-glass rounded-[28px] p-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">

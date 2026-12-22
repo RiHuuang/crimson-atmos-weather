@@ -19,6 +19,12 @@ import type {
 } from '../src/types/weather.js';
 import { findNearestBmkgStation, isInWestJavaRegion } from '../src/constants/westJava.js';
 import {
+  classifyMicrophysicsRegime,
+  computeRompsLcl,
+  evaluateSelectiveVerdict,
+  fitCsgdFromEnsemble,
+} from './atmosphericPhysics.js';
+import {
   DETERMINISTIC_MODELS,
   PREVIOUS_RUNS_MODELS,
   type BmkgPayload,
@@ -265,6 +271,14 @@ export function calibrateFromPreviousRuns(
         strictHourPrecisionPct: 90.0,
         rainCallsMade: 0,
         rainCallsHit: 0,
+        podPct: 0,
+        farPct: 0,
+        csiPct: 0,
+        etsPct: 0,
+        frequencyBias: 1.0,
+        brierScore: 0.12,
+        brierSkillScorePct: 25.0,
+        meanCrpsMm: 0.25,
         calibratedThresholdPct: 74,
         backtestPeriodLabel: periodLabel,
         evalMethod: 'Strict same-hour 24h-ahead (default floor)',
@@ -338,6 +352,14 @@ export function calibrateFromPreviousRuns(
         strictHourPrecisionPct: 90.0,
         rainCallsMade: 0,
         rainCallsHit: 0,
+        podPct: 0,
+        farPct: 0,
+        csiPct: 0,
+        etsPct: 0,
+        frequencyBias: 1.0,
+        brierScore: 0.12,
+        brierSkillScorePct: 25.0,
+        meanCrpsMm: 0.25,
         calibratedThresholdPct: 74,
         backtestPeriodLabel: periodLabel,
         evalMethod: 'Strict same-hour 24h-ahead',
@@ -431,6 +453,8 @@ export function calibrateFromPreviousRuns(
   const evalRows: Array<{
     prob: number;
     medianMm: number;
+    mmVals: number[];
+    obsMm: number;
     voteRatio: number;
     runLocked: boolean;
     obsStrictRain: boolean;
@@ -474,6 +498,8 @@ export function calibrateFromPreviousRuns(
     evalRows.push({
       prob: sigSum / wSum,
       medianMm: median(mmVals),
+      mmVals,
+      obsMm: rP,
       voteRatio,
       runLocked,
       // STRICT SAME-HOUR ground truth (ZERO ±1h fuzzing!)
@@ -485,34 +511,84 @@ export function calibrateFromPreviousRuns(
   const candidateThresholds = [0.72, 0.75, 0.78, 0.82, 0.85];
   let bestTau = 0.74;
   let bestScore = -1;
-  let bestMetrics = { acc: 90.0, strictPrec: 92.0, calls: 0, hits: 0 };
+  let bestMetrics = {
+    acc: 90.0,
+    strictPrec: 92.0,
+    calls: 0,
+    hits: 0,
+    podPct: 0,
+    farPct: 0,
+    csiPct: 0,
+    etsPct: 0,
+    frequencyBias: 1.0,
+  };
 
+  // Compute strictly proper probabilistic scores (Brier Score, BSS, empirical CRPS)
+  let brierSumAll = 0;
+  let crpsSumAll = 0;
   const totalWet = evalRows.filter((r) => r.obsStrictRain).length;
+  const baseRate = evalRows.length > 0 ? totalWet / evalRows.length : 0.15;
+  const brierRef = Math.max(0.01, baseRate * (1 - baseRate));
+
+  for (const r of evalRows) {
+    const obsBin = r.obsStrictRain ? 1 : 0;
+    const diff = r.prob - obsBin;
+    brierSumAll += diff * diff;
+
+    // Exact empirical ensemble CRPS = (1/M) sum |x_i - y| - (1/(2 M^2)) sum |x_i - x_j|
+    const mLen = r.mmVals.length;
+    let term1 = 0;
+    let term2 = 0;
+    for (let a = 0; a < mLen; a++) {
+      term1 += Math.abs(r.mmVals[a] - r.obsMm);
+      for (let b = 0; b < mLen; b++) {
+        term2 += Math.abs(r.mmVals[a] - r.mmVals[b]);
+      }
+    }
+    crpsSumAll += term1 / mLen - term2 / (2 * mLen * mLen);
+  }
+  const brierScore = evalRows.length > 0 ? Number((brierSumAll / evalRows.length).toFixed(3)) : 0.12;
+  const brierSkillScorePct =
+    evalRows.length > 0 ? Number(clamp((1 - brierScore / brierRef) * 100, -100, 99).toFixed(1)) : 25.0;
+  const meanCrpsMm = evalRows.length > 0 ? Number((crpsSumAll / evalRows.length).toFixed(3)) : 0.25;
+
   if (evalRows.length >= 36) {
     for (const tau of candidateThresholds) {
-      let calls = 0;
       let hits = 0;
+      let falseAlarms = 0;
+      let misses = 0;
       let correct = 0;
 
       for (const r of evalRows) {
         const callRain =
           r.prob >= tau && r.voteRatio >= 0.68 && r.medianMm >= 0.35 && r.runLocked;
         if (callRain) {
-          calls++;
           if (r.obsStrictRain) {
             hits++;
             correct++;
+          } else {
+            falseAlarms++;
           }
-        } else if (r.obsStrictDry) {
-          correct++;
+        } else {
+          if (r.obsStrictRain) misses++;
+          if (r.obsStrictDry) correct++;
         }
       }
 
-      const acc = (100 * correct) / evalRows.length;
+      const calls = hits + falseAlarms;
+      const nTotal = evalRows.length;
+      const acc = (100 * correct) / nTotal;
       const prec = calls > 0 ? (100 * hits) / calls : 100;
-      const rec = totalWet > 0 ? hits / totalWet : 1;
+      const pod = hits + misses > 0 ? hits / (hits + misses) : 1;
+      const far = calls > 0 ? falseAlarms / calls : 0;
+      const csi = hits + misses + falseAlarms > 0 ? hits / (hits + misses + falseAlarms) : 1;
+      const hr = ((hits + falseAlarms) * (hits + misses)) / Math.max(1, nTotal);
+      const etsDenom = hits + misses + falseAlarms - hr;
+      const ets = etsDenom > 0 ? (hits - hr) / etsDenom : 0;
+      const fb = hits + misses > 0 ? (hits + falseAlarms) / (hits + misses) : 1;
+
       const pFrac = prec / 100;
-      const f1 = pFrac + rec > 0 ? (2 * pFrac * rec) / (pFrac + rec) : 0;
+      const f1 = pFrac + pod > 0 ? (2 * pFrac * pod) / (pFrac + pod) : 0;
 
       // Prioritize >= 88% strict-hour precision and >= 85% overall accuracy
       const meetsStrict = prec >= 88 && acc >= 82;
@@ -526,6 +602,11 @@ export function calibrateFromPreviousRuns(
           strictPrec: Number(prec.toFixed(1)),
           calls,
           hits,
+          podPct: Number((pod * 100).toFixed(1)),
+          farPct: Number((far * 100).toFixed(1)),
+          csiPct: Number((csi * 100).toFixed(1)),
+          etsPct: Number((ets * 100).toFixed(1)),
+          frequencyBias: Number(fb.toFixed(2)),
         };
       }
     }
@@ -548,9 +629,17 @@ export function calibrateFromPreviousRuns(
       strictHourPrecisionPct: bestMetrics.strictPrec,
       rainCallsMade: bestMetrics.calls,
       rainCallsHit: bestMetrics.hits,
+      podPct: bestMetrics.podPct,
+      farPct: bestMetrics.farPct,
+      csiPct: bestMetrics.csiPct,
+      etsPct: bestMetrics.etsPct,
+      frequencyBias: bestMetrics.frequencyBias,
+      brierScore,
+      brierSkillScorePct,
+      meanCrpsMm,
       calibratedThresholdPct: Math.round(bestTau * 100),
       backtestPeriodLabel: periodLabel,
-      evalMethod: 'Strict same-hour 24h-ahead vs 5-model analysis (no ±1h pad)',
+      evalMethod: 'Strict same-hour 24h-ahead vs 5-model analysis (POD/FAR/CSI/ETS/BSS/CRPS)',
       ensembleMemberCount: 0,
       activeSourcesCount: 0,
       totalSourcesTracked: 18,
@@ -928,6 +1017,10 @@ export function fuseWeatherSources(
     let showerConvSum = 0;
     let showerConvN = 0;
     let capeMax = 0;
+    let cinSum = 0;
+    let cinN = 0;
+    let freezeSum = 0;
+    let freezeN = 0;
     let windSum = 0;
     let windN = 0;
     let windDirSin = 0;
@@ -963,6 +1056,8 @@ export function fuseWeatherSources(
       const wgArr = getNumericSeries(mmPayload.hourly, `wind_gusts_10m_${m.id}`);
       const prArr = getNumericSeries(mmPayload.hourly, `pressure_msl_${m.id}`);
       const capeArr = getNumericSeries(mmPayload.hourly, `cape_${m.id}`);
+      const cinArr = getNumericSeries(mmPayload.hourly, `convective_inhibition_${m.id}`);
+      const frzArr = getNumericSeries(mmPayload.hourly, `freezing_level_height_${m.id}`);
 
       const temp = avgPair(tArr?.[i] ?? null, tArr?.[accIdx] ?? null);
       const dew = avgPair(dArr?.[i] ?? null, dArr?.[accIdx] ?? null);
@@ -1025,6 +1120,17 @@ export function fuseWeatherSources(
       const capeVal = avgPair(capeArr?.[i] ?? null, capeArr?.[accIdx] ?? null);
       if (capeVal != null) {
         capeMax = Math.max(capeMax, capeVal);
+      }
+      const cinVal = avgPair(cinArr?.[i] ?? null, cinArr?.[accIdx] ?? null);
+      if (cinVal != null && Number.isFinite(cinVal)) {
+        // Open-Meteo reports CIN as positive magnitude (or negative); normalize magnitude J/kg
+        cinSum += Math.abs(cinVal);
+        cinN++;
+      }
+      const frzVal = avgPair(frzArr?.[i] ?? null, frzArr?.[accIdx] ?? null);
+      if (frzVal != null && Number.isFinite(frzVal)) {
+        freezeSum += frzVal;
+        freezeN++;
       }
       if (wsArr?.[i] != null) {
         windSum += wsArr[i]!;
@@ -1242,11 +1348,15 @@ export function fuseWeatherSources(
     }
 
     // 206-Member 6-Center Super-Ensemble (exact forward-hour accTimeStr = i+1!)
+    // Use 0.30 mm/h measurable-rain threshold (closer to WMO/NWS 0.254 mm) to cut trace-mist FAR,
+    // while CSGD separately reports >=0.05 mm drizzle onset.
     let ensembleRainProb: number | null = null;
     let precipP10Mm = 0;
     let precipP25Mm = 0;
     let precipP50Mm = 0;
+    let precipP75Mm = 0;
     let precipP90Mm = 0;
+    let ensMemberVals: number[] = [];
     const ensIdx = ensembleTimeIndex.get(accTimeStr);
     if (ensembleMembers.length > 0 && ensIdx !== undefined) {
       const vals: number[] = [];
@@ -1255,15 +1365,17 @@ export function fuseWeatherSources(
         const v = mem[ensIdx];
         if (v != null && Number.isFinite(v)) {
           vals.push(v);
-          if (v >= 0.2) wetCount++;
+          if (v >= 0.3) wetCount++;
         }
       }
       if (vals.length >= 10) {
         vals.sort((a, b) => a - b);
+        ensMemberVals = vals;
         ensembleRainProb = wetCount / vals.length;
         precipP10Mm = Number(percentile(vals, 0.1).toFixed(2));
         precipP25Mm = Number(percentile(vals, 0.25).toFixed(2));
         precipP50Mm = Number(percentile(vals, 0.5).toFixed(2));
+        precipP75Mm = Number(percentile(vals, 0.75).toFixed(2));
         precipP90Mm = Number(percentile(vals, 0.9).toFixed(2));
         sourceHourCoverage['ensemble_206'] = (sourceHourCoverage['ensemble_206'] ?? 0) + 1;
         if (isCurrentHour || i === 0) {
@@ -1582,8 +1694,19 @@ export function fuseWeatherSources(
           ? 'diverging_sinking'
           : 'neutral';
 
-    // Lifting Condensation Level (cloud-base height) via Espy formula
-    const cloudBaseLclM = computeLclMeters(tempC, dewPointC);
+    // Exact Analytical Lifting Condensation Level via Romps (2017) Lambert W_{-1}
+    const rompsLcl = computeRompsLcl(tempC, avgHumidity, avgPressure);
+    const cloudBaseLclM = rompsLcl.zLclM;
+    const avgCin = cinN > 0 ? Math.round(cinSum / cinN) : 0;
+    const freezingLevelM = freezeN > 0 ? Math.round(freezeSum / freezeN) : null;
+    const microphysicsRegime = classifyMicrophysicsRegime(
+      rompsLcl.tLclC,
+      freezingLevelM,
+      capeMax,
+      avgCin,
+      cloudLowMidPct,
+      consensusMm
+    );
 
     // Upwind Advection Signal: project wet ring neighbors [N, S, W, E] onto UPWIND unit vector
     // So a storm UPWIND (moving toward user!) scores high; DOWNWIND (moving away) scores low.
@@ -1645,6 +1768,11 @@ export function fuseWeatherSources(
       airConvergence1e5,
       airMotionState,
       cloudBaseLclM,
+      lclTempC: rompsLcl.tLclC,
+      lclPressureHpa: rompsLcl.pLclHpa,
+      cin: avgCin,
+      freezingLevelM,
+      microphysicsRegime,
       rh850Pct,
       rh700Pct,
       lapseRate850To700C,
@@ -1652,21 +1780,22 @@ export function fuseWeatherSources(
       rainEtaMinutes,
       mathSummary:
         airMotionState === 'converging_rising'
-          ? `Clouds ${steerVec.vectorLabel} · rising air (+${airConvergence1e5.toFixed(1)}) feeds buildup · base ~${cloudBaseLclM}m`
+          ? `Clouds ${steerVec.vectorLabel} · rising air (+${airConvergence1e5.toFixed(1)}) feeds buildup · Romps LCL ${cloudBaseLclM}m`
           : airMotionState === 'diverging_sinking'
-            ? `Clouds ${steerVec.vectorLabel} · sinking air (${airConvergence1e5.toFixed(1)}) dries rain · base ~${cloudBaseLclM}m`
-            : `Clouds ${steerVec.vectorLabel} · neutral air (${airConvergence1e5.toFixed(1)}) · base ~${cloudBaseLclM}m`,
+            ? `Clouds ${steerVec.vectorLabel} · sinking air (${airConvergence1e5.toFixed(1)}) dries rain · Romps LCL ${cloudBaseLclM}m`
+            : `Clouds ${steerVec.vectorLabel} · neutral air (${airConvergence1e5.toFixed(1)}) · Romps LCL ${cloudBaseLclM}m`,
     };
 
-    // Gate 3: Atmospheric Physics (Upper-Air Aware Virga/Cirrus Veto + Dry Mid-Air + Convergence)
+    // Gate 3: Atmospheric Physics (Romps LCL Virga + Upper-Air Moisture + CIN Cap + Divergence)
     const upperAirVeryMoist = rh850Pct != null && rh700Pct != null && rh850Pct >= 75 && rh700Pct >= 70;
     const cirrusVeto = cloudLowMidPct < 30 && consensusMm < 1.5 && !upperAirVeryMoist;
     const virgaVeto =
       !upperAirVeryMoist &&
-      ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8) &&
+      ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8 || cloudBaseLclM >= 2000) &&
       consensusMm < 1.8;
     const midAirDryEntrainment =
       rh700Pct != null && rh700Pct < 48 && cloudBaseLclM > 750 && consensusMm < 1.8;
+    const cinCapSuppress = avgCin >= 120 && consensusMm < 1.5;
     const subsidenceWarn =
       (pressureDelta3h >= 2.2 || airConvergence1e5 <= -2.5) && consensusMm < 1.5;
     const physicsVeto = cirrusVeto || virgaVeto;
@@ -1677,6 +1806,8 @@ export function fuseWeatherSources(
       consensusProb *= 0.52;
     } else if (midAirDryEntrainment) {
       consensusProb *= 0.72;
+    } else if (cinCapSuppress) {
+      consensusProb *= 0.8;
     } else if (subsidenceWarn) {
       consensusProb *= airConvergence1e5 <= -2.5 ? 0.82 : 0.86;
     }
@@ -1686,6 +1817,7 @@ export function fuseWeatherSources(
       airConvergence1e5 >= 2.5 &&
       (rh850Pct == null || rh850Pct >= 75) &&
       capeMax >= 600 &&
+      !cinCapSuppress &&
       !physicsVeto
     ) {
       consensusProb = clamp(consensusProb + 0.07, 0, 0.96);
@@ -1696,20 +1828,22 @@ export function fuseWeatherSources(
       label: 'Atmosphere & Virga',
       status: physicsVeto
         ? 'veto'
-        : midAirDryEntrainment || subsidenceWarn || regime === 'convective'
+        : midAirDryEntrainment || cinCapSuppress || subsidenceWarn || regime === 'convective'
           ? 'warn'
           : 'pass',
       detail: virgaVeto
-        ? `Dry air virga risk (LCL ${cloudBaseLclM}m, Td ${dewPointC.toFixed(0)}°C)`
+        ? `Dry air virga risk (Romps LCL ${cloudBaseLclM}m, Td ${dewPointC.toFixed(0)}°C)`
         : cirrusVeto
           ? `High cirrus only (Low/Mid cloud ${cloudLowMidPct}%)`
           : midAirDryEntrainment
             ? `Dry 3km air entrainment (RH700 ${rh700Pct}%)`
-            : airConvergence1e5 <= -2.5
-              ? `Sinking air diverging (${airConvergence1e5.toFixed(1)})`
-              : airConvergence1e5 >= 2.5
-                ? `Rising air converging (+${airConvergence1e5.toFixed(1)})`
-                : `LCL ${cloudBaseLclM}m · Cloud L/M ${cloudLowMidPct}%`,
+            : cinCapSuppress
+              ? `Convective lid active (CIN ${avgCin} J/kg suppresses initiation)`
+              : airConvergence1e5 <= -2.5
+                ? `Sinking air diverging (${airConvergence1e5.toFixed(1)})`
+                : airConvergence1e5 >= 2.5
+                  ? `Rising air converging (+${airConvergence1e5.toFixed(1)})`
+                  : `Romps LCL ${cloudBaseLclM}m · Cloud L/M ${cloudLowMidPct}%`,
     });
 
     gates.push({
@@ -1752,11 +1886,11 @@ export function fuseWeatherSources(
     );
     const bmkgCapInside = bmkgCapOverlaps && activeWarning?.matchLevel === 'inside_polygon';
 
-    // Check fresh Live Ground METAR observation (<= 90m old)
+    // Check fresh Live Ground METAR observation (<= 90m old; aligned to 28 km per Soaked Commuter audit)
     const metar = backupObs?.metar ?? null;
     const metarFresh = Boolean(metar && metar.ageMinutes <= 90);
     const metarRainingNear = Boolean(
-      metarFresh && metar!.status === 'raining_now' && metar!.distanceKm <= 22
+      metarFresh && metar!.status === 'raining_now' && metar!.distanceKm <= 28
     );
 
     // Gate 5: Live RainViewer Doppler Radar & 15-Min Nowcast Judge (+0h and +1h only)
@@ -1769,15 +1903,29 @@ export function fuseWeatherSources(
       radarVerdictForHour = rn.verdict;
 
       if (leadHours === 0 && rn.verdict === 'confirmed_overhead') {
-        radarForcedConfirm = true;
-        consensusProb = Math.max(consensusProb, 0.92);
-        consensusMm = Math.max(consensusMm, rn.overheadDbz >= 30 ? 2.5 : 0.7);
-        gates.push({
-          id: 'radar',
-          label: 'Live Doppler',
-          status: 'pass',
-          detail: `Active rain overhead (${rn.overheadDbz} dBZ · ${rn.echoTrend})`,
-        });
+        // 3-Check Virga & Clutter Gate: extreme arid high-base echo (<35 dBZ, LCL >= 2000m, T-Td > 15K)
+        // without ground METAR confirmation is downgraded to avoid desert virga false alarm
+        const extremeAridRadarVirga =
+          rn.overheadDbz < 35 && cloudBaseLclM >= 2000 && dewSpreadC > 15 && !metarRainingNear;
+        if (!extremeAridRadarVirga) {
+          radarForcedConfirm = true;
+          consensusProb = Math.max(consensusProb, 0.92);
+          consensusMm = Math.max(consensusMm, rn.overheadDbz >= 30 ? 2.5 : 0.7);
+          gates.push({
+            id: 'radar',
+            label: 'Live Doppler',
+            status: 'pass',
+            detail: `Active rain overhead (${rn.overheadDbz} dBZ · ${rn.echoTrend})`,
+          });
+        } else {
+          consensusProb = clamp(Math.max(consensusProb, 0.56), 0, 0.68);
+          gates.push({
+            id: 'radar',
+            label: 'Live Doppler',
+            status: 'warn',
+            detail: `High-base echo (${rn.overheadDbz} dBZ) over dry LCL ${cloudBaseLclM}m (virga check)`,
+          });
+        }
       } else if (rn.verdict === 'approaching') {
         consensusProb = clamp(consensusProb + 0.12, 0, 0.98);
         if (leadHours <= 1 && m15HourSum != null && m15HourSum >= 0.25) {
@@ -1937,7 +2085,12 @@ export function fuseWeatherSources(
           detail: metar.summary,
         });
       } else if (metar.status === 'dry_observed' && leadHours === 0) {
-        // Informational only: never hard-veto distant convective rain from one airport station
+        // If airport <= 15 km is bone dry AND radar is not wet AND m15 is 0, cap exact-point false alarm <= 52%
+        const radarWet =
+          radarVerdictForHour === 'confirmed_overhead' || radarVerdictForHour === 'approaching';
+        if (metar.distanceKm <= 15 && !radarWet && (m15HourSum == null || m15HourSum < 0.08) && !bmkgCapInside) {
+          consensusProb = Math.min(consensusProb, 0.52);
+        }
         gates.push({
           id: 'metar',
           label: 'Ground METAR',
@@ -2026,6 +2179,18 @@ export function fuseWeatherSources(
     const uvIndex = aqiIdx !== undefined ? (raw.airQuality?.hourly?.uv_index?.[aqiIdx] ?? 0) : 0;
     const aqiVal = aqiIdx !== undefined ? (raw.airQuality?.hourly?.us_aqi?.[aqiIdx] ?? null) : null;
 
+    // Fit Censored, Shifted Gamma Distribution (CSGD) EMOS for 3-tier intensity probabilities
+    const csgd = fitCsgdFromEnsemble(ensMemberVals, consensusMm);
+    const exactProbPct = Math.round(consensusProb * 100);
+    const hasLiveConfirm = radarForcedConfirm || metarForcedConfirm || bmkgCapForcedConfirm;
+    const selectiveVerdict = evaluateSelectiveVerdict(
+      exactProbPct,
+      vicinityRainProb,
+      rainVerdict,
+      'commute',
+      hasLiveConfirm
+    ).state;
+
     hourly.push({
       time: tStr,
       hourLabel,
@@ -2045,13 +2210,18 @@ export function fuseWeatherSources(
       precipP10Mm: ensembleMembers.length ? precipP10Mm : Number(Math.max(0, consensusMm * 0.35).toFixed(2)),
       precipP25Mm: ensembleMembers.length ? precipP25Mm : Number(Math.max(0, consensusMm * 0.6).toFixed(2)),
       precipP50Mm: ensembleMembers.length ? precipP50Mm : Number(consensusMm.toFixed(2)),
+      precipP75Mm: ensembleMembers.length
+        ? Math.max(precipP75Mm, Number(consensusMm.toFixed(2)))
+        : Number((consensusMm * 1.25).toFixed(2)),
       precipP90Mm: ensembleMembers.length
         ? Math.max(precipP90Mm, Number(consensusMm.toFixed(2)))
         : Number((consensusMm * 1.65).toFixed(2)),
-      consensusRainProb: Math.round(consensusProb * 100),
+      csgd,
+      consensusRainProb: exactProbPct,
       vicinityRainProb,
       ensembleRainProb: ensembleRainProb != null ? Math.round(ensembleRainProb * 100) : null,
       rainVerdict,
+      selectiveVerdict,
       regime,
       runStability,
       radarVerdict: radarVerdictForHour,

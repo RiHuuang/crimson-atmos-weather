@@ -318,10 +318,95 @@ export function unavailableRadarTelemetry(): RadarNowcastTelemetry {
     steeringSpeedKmh: 0,
     steeringFromDeg: 0,
     rainEtaMinutes: null,
+    opticalFlowSpeedKmh: null,
+    opticalFlowToDeg: null,
+    motionSource: '700_850hpa',
     echoTrend: 'unavailable',
     verdict: 'no_coverage',
     summary: 'Doppler radar tile telemetry unavailable',
     sampledAt: null,
+  };
+}
+
+/**
+ * 2D normalized cross-correlation optical-flow block matching between two consecutive
+ * RainViewer frames (e.g., t-20m -> t-0m) over a ±6 px shift window around (px, py).
+ * Estimates actual empirical echo velocity vector directly from radar reflectivity fields.
+ */
+function estimateRadarOpticalFlow(
+  rgbaPrev: Uint8ClampedArray,
+  rgbaCurr: Uint8ClampedArray,
+  coords: TilePixelCoords,
+  dtMinutes: number
+): { speedKmh: number; toDeg: number; corr: number } | null {
+  if (dtMinutes <= 0) return null;
+  const { px, py, kmPerPx } = coords;
+  const halfPatch = 24;
+  const maxShift = 6;
+
+  // Build local dBZ grids for patch + margin
+  const x0 = Math.max(maxShift, px - halfPatch);
+  const x1 = Math.min(255 - maxShift, px + halfPatch);
+  const y0 = Math.max(maxShift, py - halfPatch);
+  const y1 = Math.min(255 - maxShift, py + halfPatch);
+  if (x1 - x0 < 12 || y1 - y0 < 12) return null;
+
+  const dbzAt = (buf: Uint8ClampedArray, x: number, y: number): number => {
+    const i = (y * 256 + x) * 4;
+    return classifyRainViewerPixel(buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
+  };
+
+  // Require sufficient real echo energy (>= 12 wet pixels) before running optical flow
+  let wetCount = 0;
+  let sumPrevSq = 0;
+  for (let y = y0; y <= y1; y += 2) {
+    for (let x = x0; x <= x1; x += 2) {
+      const v = dbzAt(rgbaPrev, x, y);
+      if (v >= 20) wetCount++;
+      sumPrevSq += v * v;
+    }
+  }
+  if (wetCount < 12 || sumPrevSq < 100) return null;
+
+  let bestCorr = -1;
+  let bestDx = 0;
+  let bestDy = 0;
+
+  for (let dy = -maxShift; dy <= maxShift; dy++) {
+    for (let dx = -maxShift; dx <= maxShift; dx++) {
+      let dot = 0;
+      let sumCurrSq = 0;
+      for (let y = y0; y <= y1; y += 2) {
+        for (let x = x0; x <= x1; x += 2) {
+          const vp = dbzAt(rgbaPrev, x, y);
+          const vc = dbzAt(rgbaCurr, x + dx, y + dy);
+          dot += vp * vc;
+          sumCurrSq += vc * vc;
+        }
+      }
+      if (sumCurrSq < 100) continue;
+      const corr = dot / Math.sqrt(sumPrevSq * sumCurrSq);
+      if (corr > bestCorr) {
+        bestCorr = corr;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  if (bestCorr < 0.45) return null;
+  const distPx = Math.hypot(bestDx, bestDy);
+  if (distPx < 0.5) return null;
+
+  const speedKmh = (distPx * kmPerPx * 60) / dtMinutes;
+  if (speedKmh < 3 || speedKmh > 130) return null;
+
+  // Tile +x is East, tile -y is North -> bearing clockwise from North
+  const toDeg = (Math.atan2(bestDx, -bestDy) * (180 / Math.PI) + 360) % 360;
+  return {
+    speedKmh: Number(speedKmh.toFixed(1)),
+    toDeg: Math.round(toDeg),
+    corr: Number(bestCorr.toFixed(2)),
   };
 }
 
@@ -345,11 +430,48 @@ export async function sampleLiveRadarNowcast(
   );
 
   const decoded = await Promise.all(urls.map((u) => fetchTileRgba(u)));
-  const validSamples: FrameSample[] = [];
-  for (const rgba of decoded) {
-    if (rgba) {
-      validSamples.push(analyzeTileFrame(rgba, coords, windDirFromDeg, westJavaCorridor));
+
+  // Compute empirical 2D cross-correlation optical flow between earliest & latest valid frames
+  let opticalFlow: { speedKmh: number; toDeg: number; corr: number } | null = null;
+  const validDecoded: Array<{ rgba: Uint8ClampedArray; timeSec: number }> = [];
+  for (let i = 0; i < decoded.length; i++) {
+    if (decoded[i]) {
+      validDecoded.push({ rgba: decoded[i]!, timeSec: recentFrames[i].time });
     }
+  }
+  if (validDecoded.length >= 2) {
+    const first = validDecoded[0];
+    const last = validDecoded[validDecoded.length - 1];
+    const dtMin = Math.max(5, (last.timeSec - first.timeSec) / 60);
+    opticalFlow = estimateRadarOpticalFlow(first.rgba, last.rgba, coords, dtMin);
+  }
+
+  // Blend empirical radar optical flow (60%) with 700-850 hPa steering wind (40%) when available
+  let effFromDeg = windDirFromDeg;
+  let effSpeedKmh = steeringSpeedKmh;
+  let motionSource: RadarNowcastTelemetry['motionSource'] = '700_850hpa';
+
+  if (opticalFlow) {
+    const stRad = (windDirFromDeg * Math.PI) / 180;
+    const uSteer = -steeringSpeedKmh * Math.sin(stRad);
+    const vSteer = -steeringSpeedKmh * Math.cos(stRad);
+    const ofRad = (opticalFlow.toDeg * Math.PI) / 180;
+    const uOf = opticalFlow.speedKmh * Math.sin(ofRad);
+    const vOf = opticalFlow.speedKmh * Math.cos(ofRad);
+    const uBlend = 0.6 * uOf + 0.4 * uSteer;
+    const vBlend = 0.6 * vOf + 0.4 * vSteer;
+    const blendSpd = Math.hypot(uBlend, vBlend);
+    if (blendSpd >= 2) {
+      const blendToDeg = (Math.atan2(uBlend, vBlend) * (180 / Math.PI) + 360) % 360;
+      effFromDeg = (blendToDeg + 180) % 360;
+      effSpeedKmh = blendSpd;
+      motionSource = 'radar_optical_flow';
+    }
+  }
+
+  const validSamples: FrameSample[] = [];
+  for (const item of validDecoded) {
+    validSamples.push(analyzeTileFrame(item.rgba, coords, effFromDeg, westJavaCorridor));
   }
 
   if (!validSamples.length) return unavailableRadarTelemetry();
@@ -381,7 +503,7 @@ export async function sampleLiveRadarNowcast(
   const upwindKm = latest.nearestUpwindKm;
   const rainEtaMinutes = computeRainEtaMinutes(
     overheadConfirmed ? 0 : upwindDbz >= 24 && latest.upwindWetFrac >= 0.05 ? upwindKm : null,
-    steeringSpeedKmh,
+    effSpeedKmh,
     overheadConfirmed
   );
 
@@ -392,7 +514,8 @@ export async function sampleLiveRadarNowcast(
     verdict = 'approaching';
     const etaPart = rainEtaMinutes != null ? ` · ETA ~${rainEtaMinutes} min` : '';
     const distPart = upwindKm != null ? `${upwindKm.toFixed(0)} km` : '6–45 km';
-    summary = `Live Doppler tracking ${Math.round(upwindDbz)} dBZ storm ${distPart} upwind${etaPart}`;
+    const flowTag = motionSource === 'radar_optical_flow' ? ' (optical flow)' : '';
+    summary = `Live Doppler tracking ${Math.round(upwindDbz)} dBZ storm ${distPart} upwind${etaPart}${flowTag}`;
   } else if (westJavaCorridor && corridorDbz >= 28 && latest.corridorWetFrac >= 0.05) {
     verdict = 'approaching';
     summary = `West Java corridor: ${Math.round(corridorDbz)} dBZ convective cell within 28 km (${echoTrend})`;
@@ -412,9 +535,12 @@ export async function sampleLiveRadarNowcast(
     overheadDbz,
     approachingDbz1h,
     nearestUpwindKm: upwindKm,
-    steeringSpeedKmh: Math.round(steeringSpeedKmh),
-    steeringFromDeg: Math.round((windDirFromDeg + 360) % 360),
+    steeringSpeedKmh: Math.round(effSpeedKmh),
+    steeringFromDeg: Math.round((effFromDeg + 360) % 360),
     rainEtaMinutes,
+    opticalFlowSpeedKmh: opticalFlow?.speedKmh ?? null,
+    opticalFlowToDeg: opticalFlow?.toDeg ?? null,
+    motionSource,
     echoTrend,
     verdict,
     summary,

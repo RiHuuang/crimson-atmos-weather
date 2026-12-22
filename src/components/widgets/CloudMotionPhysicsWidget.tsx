@@ -12,7 +12,8 @@ import {
   Timer,
   Wind,
 } from 'lucide-react';
-import type { FusedWeatherResponse, HourlyConsensusPoint } from '../../types/weather';
+import type { CostLossProfile, FusedWeatherResponse, HourlyConsensusPoint } from '../../types/weather';
+import { COST_LOSS_PRESETS } from '../../../server/atmosphericPhysics';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
 import { EASE_OUT_EXPO, type MotionFeelId } from '../../lib/motionPresets';
 
@@ -20,6 +21,7 @@ interface CloudMotionPhysicsWidgetProps {
   data: FusedWeatherResponse;
   selectedEpochMs: number;
   motionFeel: MotionFeelId;
+  costLossProfile?: CostLossProfile;
   spanClass?: string;
   onExpand?: () => void;
 }
@@ -28,6 +30,7 @@ export const CloudMotionPhysicsWidget: React.FC<CloudMotionPhysicsWidgetProps> =
   data,
   selectedEpochMs,
   motionFeel,
+  costLossProfile = 'commute',
   spanClass = 'md:col-span-2 lg:col-span-2',
   onExpand,
 }) => {
@@ -94,16 +97,26 @@ export const CloudMotionPhysicsWidget: React.FC<CloudMotionPhysicsWidgetProps> =
       tone: isRising ? 'text-[#FF9DB5]' : isSinking ? 'text-[var(--ok-mint)]' : 'text-[var(--text-secondary)]',
     },
     {
-      label: `Cloud Base (LCL): ${kin.cloudBaseLclM} m`,
+      label: `Romps LCL: ${kin.cloudBaseLclM} m (${kin.lclTempC.toFixed(1)}°C)`,
       meaning:
-        'Espy formula 125 × (T − Td): altitude where rising air cools into cloud bottom.',
+        'Romps (2017) exact analytical Lambert W_{-1} cloud-base altitude (≤5 m accuracy — fixes Espy’s 30 m tropical error).',
       action:
-        kin.cloudBaseLclM < 600
-          ? 'Low cloud base — raindrops reach pavement easily.'
-          : kin.cloudBaseLclM > 1200
-            ? 'High cloud base — light rain often evaporates before hitting ground.'
-            : 'Typical tropical afternoon cumulus height.',
+        kin.cloudBaseLclM < 700
+          ? 'Very low tropical cloud base — warm rain hits pavement cleanly.'
+          : kin.cloudBaseLclM >= 2000
+            ? 'Very high cloud base (≥2 km) — high virga evaporation risk.'
+            : 'Moderate cloud base height.',
       tone: 'text-[var(--text-primary)]',
+    },
+    {
+      label: `CIN ${kin.cin} J/kg · CSGD (${activeHour.csgd.drizzleOnsetProbPct}/${activeHour.csgd.measurableRainProbPct}/${activeHour.csgd.heavyRainProbPct}%)`,
+      meaning:
+        'CIN is the atmospheric "lid" blocking storms (>120 J/kg caps initiation). CSGD splits mixed rain into Drizzle (≥0.05) / Measurable (≥0.25) / Heavy (≥2.5 mm/h).',
+      action:
+        kin.cin >= 120
+          ? 'Strong CIN lid — afternoon pop-up showers are suppressed.'
+          : `Active mode: ${COST_LOSS_PRESETS[costLossProfile].label} (${COST_LOSS_PRESETS[costLossProfile].ratioLabel}).`,
+      tone: 'text-[var(--accent-warm)]',
     },
     {
       label: `3 km Moisture (RH700): ${kin.rh700Pct != null ? `${kin.rh700Pct}%` : 'N/A'}`,
@@ -119,12 +132,27 @@ export const CloudMotionPhysicsWidget: React.FC<CloudMotionPhysicsWidgetProps> =
     },
   ];
 
+  const microLabel =
+    kin.microphysicsRegime === 'capped_cin'
+      ? `CIN Lid (${kin.cin} J/kg)`
+      : kin.microphysicsRegime === 'mixed_wbf_convective'
+        ? 'Mixed WBF Ice/Convective'
+        : kin.microphysicsRegime === 'warm_coalescence'
+          ? 'Warm Coalescence'
+          : 'Dry / Stable';
+
   return (
     <InteractiveWidgetCard
       motionFeel={motionFeel}
       spanClass={spanClass}
       title={`Cloud Motion & Math · ${activeHour.windowLabel}`}
-      badge={kin.steeringLayerSource === '700_850hpa' ? '700–850 hPa Live' : 'Surface Vector'}
+      badge={
+        data.radarNowcast.motionSource === 'radar_optical_flow'
+          ? 'Optical Flow + 700–850 hPa'
+          : kin.steeringLayerSource === '700_850hpa'
+            ? 'Romps LCL · 700–850 hPa'
+            : 'Surface Vector'
+      }
       layoutId="widget-physics"
       onExpand={onExpand}
       testId="cloud-physics-widget"
@@ -262,39 +290,39 @@ export const CloudMotionPhysicsWidget: React.FC<CloudMotionPhysicsWidgetProps> =
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[#1A050C]/65 p-2.5">
                   <div className="flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                     <Cloud className="h-3 w-3 text-[var(--accent-warm)]" />
-                    Cloud Base (LCL)
+                    Romps LCL (Exact)
                   </div>
                   <div className="font-mono-num mt-0.5 text-sm font-bold text-[var(--text-primary)]">
                     {kin.cloudBaseLclM} m
+                    <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
+                      {kin.lclTempC.toFixed(0)}°C
+                    </span>
                   </div>
                   <div className="mt-0.5 text-[10px] leading-tight text-[var(--text-secondary)]">
-                    {kin.cloudBaseLclM < 600
-                      ? 'Low cloud base — rain hits ground easily.'
-                      : kin.cloudBaseLclM > 1200
-                        ? 'High base — light rain can evaporate mid-air.'
-                        : '125 × (T−Td): normal rain-reaching height.'}
+                    {microLabel}
+                    {kin.freezingLevelM != null ? ` · 0°C @ ${(kin.freezingLevelM / 1000).toFixed(1)} km` : ''}
                   </div>
                 </div>
 
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[#1A050C]/65 p-2.5">
                   <div className="flex items-center gap-1 text-[9.5px] font-bold uppercase tracking-wider text-[var(--text-muted)]">
                     <Droplets className="h-3 w-3 text-[var(--rain-ice)]" />
-                    3 km Air (RH700)
+                    3 km RH700 & CIN
                   </div>
                   <div className="font-mono-num mt-0.5 text-sm font-bold text-[var(--text-primary)]">
                     {kin.rh700Pct != null ? `${kin.rh700Pct}%` : 'N/A'}
-                    {kin.lapseRate850To700C != null && (
-                      <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
-                        ΔT {kin.lapseRate850To700C}°
-                      </span>
-                    )}
+                    <span className="ml-1 text-[10px] font-normal text-[var(--text-muted)]">
+                      CIN {kin.cin}
+                    </span>
                   </div>
                   <div className="mt-0.5 text-[10px] leading-tight text-[var(--text-secondary)]">
-                    {kin.rh700Pct != null && kin.rh700Pct < 48
-                      ? 'Dry air aloft (<48%) breaks apart storms.'
-                      : kin.rh700Pct != null && kin.rh700Pct >= 70
-                        ? 'Moist aloft (>70%) keeps storms alive.'
-                        : 'Mid-level humidity feeding cloud growth.'}
+                    {kin.cin >= 120
+                      ? 'Strong CIN cap suppressing storms.'
+                      : kin.rh700Pct != null && kin.rh700Pct < 48
+                        ? 'Dry air aloft (<48%) breaks apart storms.'
+                        : kin.rh700Pct != null && kin.rh700Pct >= 70
+                          ? 'Moist aloft (>70%) keeps storms alive.'
+                          : 'Mid-level moisture & stability check.'}
                   </div>
                 </div>
               </div>
