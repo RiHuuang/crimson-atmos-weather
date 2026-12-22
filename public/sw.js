@@ -1,4 +1,4 @@
-const CACHE_NAME = 'crimson-atmos-v7';
+const CACHE_NAME = 'crimson-atmos-v8';
 const APP_SHELL = ['./', './index.html', './manifest.webmanifest', './favicon.svg', './icons/icon-192.png', './icons/apple-touch-icon.png'];
 
 self.addEventListener('install', (event) => {

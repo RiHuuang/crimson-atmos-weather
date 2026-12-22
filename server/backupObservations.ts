@@ -73,7 +73,17 @@ async function fetchCrossOriginText(
   const isBrowser = typeof window !== 'undefined';
 
   if (isBrowser && isNativeCapacitor()) {
-    const capHttp = getCapacitorHttp();
+    let capHttp = getCapacitorHttp();
+    if (!capHttp) {
+      try {
+        const mod = await import('@capacitor/core');
+        if (mod?.CapacitorHttp) {
+          capHttp = mod.CapacitorHttp;
+        }
+      } catch {
+        capHttp = null;
+      }
+    }
     if (capHttp) {
       try {
         const res = await capHttp.get({

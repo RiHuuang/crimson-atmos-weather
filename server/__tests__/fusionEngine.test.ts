@@ -568,18 +568,18 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
 
     const startIso = new Date(Math.floor(nowMs / 3600_000) * 3600_000).toISOString().slice(0, 16);
     const times = makeHourlyTimes(48, startIso);
-    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = {
+    const corrHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = {
       time: times,
       temperature_2m_ecmwf_ifs: times.map(() => 29),
       dew_point_2m_ecmwf_ifs: times.map(() => 25),
       cloud_cover_low_ecmwf_ifs: times.map(() => 80),
       cloud_cover_mid_ecmwf_ifs: times.map(() => 75),
-      precipitation_ecmwf_ifs: times.map(() => 0.1),
+      precipitation_ecmwf_ifs: times.map((_, idx) => (idx === 1 ? 1.1 : 0)),
     };
 
-    const fused = fuseWeatherSources(
+    const corroborated = fuseWeatherSources(
       {
-        multiModel: { latitude: -6.2383, longitude: 106.9756, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        multiModel: { latitude: -6.2383, longitude: 106.9756, timezone: 'UTC', utc_offset_seconds: 0, hourly: corrHourly },
         ensemble: null,
         currentAndNowcast: null,
         airQuality: null,
@@ -597,15 +597,146 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
           activeLocalWarning: warning,
         },
         previousRuns: null,
-        backtestPeriodLabel: 'BMKG CAP fixture',
+        backtestPeriodLabel: 'BMKG CAP corroborated fixture',
       },
       { name: 'Bekasi', country: 'Indonesia', latitude: -6.2383, longitude: 106.9756 }
     );
 
-    expect(fused.hourly[0].rainVerdict).toBe('WILL_RAIN');
-    expect(fused.hourly[0].judgementGates.some((g) => g.id === 'bmkg_cap' && g.status === 'pass')).toBe(true);
+    expect(corroborated.hourly[0].rainVerdict).toBe('WILL_RAIN');
+    expect(corroborated.hourly[0].judgementGates.some((g) => g.id === 'bmkg_cap' && g.status === 'pass')).toBe(true);
     // 10 hours later (outside CAP window) must remain DRY
-    expect(fused.hourly[10].rainVerdict).toBe('DRY');
+    expect(corroborated.hourly[10].rainVerdict).toBe('DRY');
+  });
+
+  it('prevents Pagedangan-style false WILL_RAIN and phantom drizzle under uncorroborated BMKG watch + distant upwind storm', () => {
+    const nowMs = Date.now();
+    const curHourMs = Math.floor(nowMs / 3600_000) * 3600_000;
+    const prevHourIso = new Date(curHourMs - 3600_000).toISOString().slice(0, 16);
+    const curHourIso = new Date(curHourMs).toISOString().slice(0, 16);
+    const times = makeHourlyTimes(48, prevHourIso); // idx 0 = -1h (11:00), idx 1 = 0h (12:00), idx 2 = +1h (13:00)
+
+    const sharpModels = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless', 'meteofrance_seamless', 'knmi_seamless', 'dmi_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    sharpModels.forEach((m, mIdx) => {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 31);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 24);
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 68);
+      hourlyData[`cloud_cover_${m}`] = times.map(() => 82);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 65);
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 60);
+      // Open-Meteo preceding-hour: accIdx = i+1 ->
+      // idx 1 (11:00): all dry; idx 2 (12:00): only 1/7 wet; idx 3 (13:00): 5/7 wet!
+      hourlyData[`precipitation_${m}`] = times.map((_, idx) =>
+        idx === 2 && mIdx < 1 ? 0.5 : idx === 3 && mIdx < 5 ? 2.1 : 0
+      );
+    });
+
+    // 20% EPS wet at 11:00/12:00, 50% wet at 13:00
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 40; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_gfs`] = times.map((_, idx) =>
+        (idx === 1 || idx === 2) && k <= 8 ? 0.4 : idx === 3 && k <= 20 ? 1.4 : 0
+      );
+    }
+
+    // 1/5 spatial ring wet at 12:00 (1.0 mm), 4/5 wet at 13:00 (5.0 mm)
+    const makeRing = (wet12: boolean, wet13: boolean) => ({
+      latitude: -6.295,
+      longitude: 106.645,
+      timezone: 'UTC',
+      utc_offset_seconds: 0,
+      hourly: {
+        time: times,
+        precipitation_ecmwf_ifs: times.map((_, idx) => (wet12 && idx === 2 ? 1.0 : wet13 && idx === 3 ? 5.0 : 0)),
+        precipitation_icon_seamless: times.map((_, idx) => (wet13 && idx === 3 ? 2.5 : 0)),
+        precipitation_gfs_seamless: times.map(() => 0),
+        wind_speed_10m_ecmwf_ifs: times.map(() => 15),
+        wind_direction_10m_ecmwf_ifs: times.map(() => 260),
+      },
+    });
+
+    const effIso = new Date(curHourMs - 15 * 60_000).toISOString();
+    const expIso = new Date(curHourMs + 120 * 60_000).toISOString();
+    const capXml = `<alert><identifier>pgd-1</identifier><event>Hujan Lebat dan Petir</event><headline>Hujan Lebat di Jakarta</headline><severity>Moderate</severity><certainty>Observed</certainty><effective>${effIso}</effective><expires>${expIso}</expires><areaDesc>Jakarta</areaDesc><description>PAGEDANGAN, CISAUK</description><polygon>-6.40,106.50 -6.40,106.80 -6.15,106.80 -6.15,106.50 -6.40,106.50</polygon></alert>`;
+    const warning = parseBmkgCapWarningXml(capXml, -6.295, 106.645, { name: 'Pagedangan', kotkab: 'Tangerang' }, nowMs)!;
+
+    const fused = fuseWeatherSources(
+      {
+        multiModel: { latitude: -6.295, longitude: 106.645, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: {
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          current: {
+            time: curHourIso,
+            temperature_2m: 30.7,
+            relative_humidity_2m: 70,
+            apparent_temperature: 34,
+            is_day: 1,
+            precipitation: 0.05, // coarse mist
+            rain: 0.05,
+            weather_code: 51, // phantom Light Drizzle!
+            cloud_cover: 80,
+            pressure_msl: 1008,
+            wind_speed_10m: 14,
+            wind_direction_10m: 260,
+            wind_gusts_10m: 22,
+          },
+        },
+        airQuality: null,
+        metNorway: null,
+        bmkg: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: {
+          coverageActive: true,
+          overheadDbz: 0,
+          approachingDbz1h: 50,
+          nearestUpwindKm: 25.6,
+          steeringSpeedKmh: 21,
+          steeringFromDeg: 257,
+          rainEtaMinutes: 71, // lands NEXT hour (+1h), NOT this hour!
+          opticalFlowSpeedKmh: 22.2,
+          opticalFlowToDeg: 81,
+          motionSource: 'radar_optical_flow',
+          echoTrend: 'steady',
+          verdict: 'approaching',
+          summary: 'Live Doppler tracking 46 dBZ storm 26 km upwind · ETA ~71 min',
+          sampledAt: new Date().toISOString(),
+        },
+        spatialRing: [makeRing(false, true), makeRing(false, true), makeRing(false, true), makeRing(true, true), makeRing(false, false)],
+        upperAir: null,
+        backupObservations: {
+          ...emptyBackupObservations(true),
+          bmkgWarnings: [warning],
+          activeLocalWarning: warning,
+        },
+        previousRuns: null,
+        backtestPeriodLabel: 'Pagedangan false-alarm regression',
+      },
+      { name: 'Kecamatan Pagedangan', admin1: 'Banten', country: 'Indonesia', latitude: -6.295, longitude: 106.645 }
+    );
+
+    const hPrev = fused.hourly[0]; // 11:00 (-1h)
+    const hCurr = fused.hourly[1]; // 12:00 (0h)
+    const hNext = fused.hourly[2]; // 13:00 (+1h)
+
+    // 11:00 and 12:00 MUST NOT lie WILL_RAIN and MUST stay <= 52%
+    expect(hPrev.rainVerdict).not.toBe('WILL_RAIN');
+    expect(hPrev.consensusRainProb).toBeLessThanOrEqual(52);
+    expect(hCurr.rainVerdict).not.toBe('WILL_RAIN');
+    expect(hCurr.consensusRainProb).toBeLessThanOrEqual(52);
+
+    // 1/5 wet ring point MUST NOT inflate vicinity to 79%!
+    expect(hCurr.vicinityRainProb).toBeLessThanOrEqual(45);
+
+    // Hero phantom "Light Drizzle" cleared when live Doppler overhead is 0 dBZ
+    expect(fused.current.weatherCode).toBe(3);
+    expect(fused.current.precipMm).toBe(0);
+
+    // 13:00 (+1h) where ETA ~71 min lands with 5/7 sharp models DOES catch rain accurately!
+    expect(hNext.rainVerdict === 'WILL_RAIN' || hNext.rainVerdict === 'LIKELY_RAIN').toBe(true);
   });
 
   it('parses METAR ground tokens accurately and confirms active rain at +0h', () => {

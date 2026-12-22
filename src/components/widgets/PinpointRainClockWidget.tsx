@@ -537,7 +537,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
               <span className="font-mono-num text-[var(--rain-ice)]">mm / 15m</span>
             </div>
             <div className="grid grid-cols-12 gap-1">
-              {data.minutely15.slice(0, 12).map((m) => (
+              {data.minutely15.slice(0, 12).map((m, idx) => (
                 <div key={m.time} title={`${m.windowLabel}: ${m.precipMm} mm`} className="flex flex-col items-center gap-0.5">
                   <div className="flex h-5 w-full items-end rounded bg-white/[0.04] p-[1px]">
                     <div
@@ -547,8 +547,8 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                       style={{ height: `${Math.min(100, Math.max(12, m.precipMm * 42))}%` }}
                     />
                   </div>
-                  <span className="font-mono-num text-[8px] text-[var(--text-muted)]">
-                    {m.timeLabel}
+                  <span className="h-3 whitespace-nowrap font-mono-num text-[8px] leading-none text-[var(--text-muted)]">
+                    {idx % 3 === 0 || idx === 11 ? m.timeLabel : ''}
                   </span>
                 </div>
               ))}
