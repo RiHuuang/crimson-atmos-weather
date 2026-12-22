@@ -1,7 +1,13 @@
 import type {
+  ArrivalDistribution,
+  ArrivalDistributionPoint,
   CostLossProfile,
   CsgdCalibration,
+  CsgdPdfCurve,
+  CsgdPdfPoint,
+  HourlyConsensusPoint,
   MicrophysicsRegime,
+  RadarNowcastTelemetry,
   RainVerdict,
   SelectiveVerdict,
 } from '../src/types/weather.js';
@@ -439,5 +445,264 @@ export function evaluateSelectiveVerdict(
         : shouldAct
           ? `Above your ${cfg.actionThreshold}% C/L action line — carry an umbrella, but dry pockets remain.`
           : `Below your ${cfg.actionThreshold}% C/L line — watch live radar before leaving.`,
+  };
+}
+
+/**
+ * Evaluate the continuous shifted-Gamma probability density function
+ * g_{k,theta}(y + delta) for y > 0 alongside the discrete dry spike P(Y = 0).
+ * Used to render the true mixed discrete-continuous CSGD rainfall distribution graphic.
+ */
+export function sampleCsgdPdfCurve(
+  csgd: CsgdCalibration,
+  p90Mm = 2.0,
+  numBins = 28
+): CsgdPdfCurve {
+  const k = Math.max(0.2, csgd.shapeK);
+  const theta = Math.max(0.1, csgd.scaleTheta);
+  const delta = Math.max(0, csgd.shiftDelta);
+  const drySpikePct = clampVal(Math.round(csgd.dryProbPct), 0, 100);
+  const wetAreaPct = Math.max(0, 100 - drySpikePct);
+
+  const maxMmAxis = Number(
+    clampVal(Math.max(3.6, p90Mm * 1.45, csgd.heavyRainProbPct >= 20 ? 8.0 : 4.0), 3.6, 18.0).toFixed(1)
+  );
+  const logNorm = lnGamma(k) + k * Math.log(theta);
+
+  const rawPoints: Array<{ mmPerHr: number; density: number; tier: CsgdPdfPoint['tier'] }> = [];
+  let maxDensity = 0;
+  let modeMmPerHr = 0;
+
+  for (let i = 0; i < numBins; i++) {
+    // Non-linear grid: finer resolution near drizzle/light rain (0.05..1.5 mm), wider into heavy tail
+    const frac = i / Math.max(1, numBins - 1);
+    const mm = 0.05 + Math.pow(frac, 1.35) * (maxMmAxis - 0.05);
+    const shifted = mm + delta;
+    const logPdf = (k - 1) * Math.log(Math.max(1e-6, shifted)) - shifted / theta - logNorm;
+    const rawDensity = Number.isFinite(logPdf) && logPdf > -40 ? Math.exp(logPdf) : 0;
+    // Scale density smoothly to wet probability mass so dry hours never show a deceptive giant curve
+    const density = wetAreaPct <= 1 ? 0 : rawDensity;
+    if (density > maxDensity) {
+      maxDensity = density;
+      modeMmPerHr = mm;
+    }
+    const tier: CsgdPdfPoint['tier'] = mm < 0.254 ? 'drizzle' : mm < 2.5 ? 'rain' : 'heavy';
+    rawPoints.push({
+      mmPerHr: Number(mm.toFixed(2)),
+      density: Number(density.toFixed(4)),
+      tier,
+    });
+  }
+
+  // Scale normalized height visually relative to wetAreaPct so a 95% dry hour has a visibly flatter curve
+  const wetVisualScale = clampVal(wetAreaPct / 65, 0.08, 1.0);
+  const points: CsgdPdfPoint[] = rawPoints.map((pt) => ({
+    mmPerHr: pt.mmPerHr,
+    density: pt.density,
+    normDensity:
+      maxDensity > 1e-6 ? Number(((pt.density / maxDensity) * wetVisualScale).toFixed(3)) : 0,
+    tier: pt.tier,
+  }));
+
+  return {
+    drySpikePct,
+    wetAreaPct,
+    maxMmAxis,
+    points,
+    modeMmPerHr: Number(modeMmPerHr.toFixed(2)),
+  };
+}
+
+function formatOffsetLocalTime(nowUtcMs: number, utcOffsetSec: number, offsetMin: number): string {
+  const localMs = nowUtcMs + utcOffsetSec * 1000 + offsetMin * 60_000;
+  const d = new Date(localMs);
+  const hh = String(d.getUTCHours()).padStart(2, '0');
+  const mm = String(d.getUTCMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+/**
+ * Build a smooth 3-hour (13 x 15-minute) Storm Arrival Probability Distribution Curve.
+ * Fuses baseline hourly exact probabilities with a physically-grounded radar advection-dispersion
+ * bell curve whose peak amplitude increases as an approaching storm closes distance (exp(-max(0, d - 4)/28))
+ * and whose timing spread widens linearly with lead time (Lagrangian spatial skill decay).
+ */
+export function buildArrivalDistributionTimeline(params: {
+  hourly: Pick<
+    HourlyConsensusPoint,
+    'epochMs' | 'consensusRainProb' | 'precipMm' | 'rainVerdict' | 'kinematics'
+  >[];
+  currIdx: number;
+  nowUtcMs: number;
+  utcOffsetSeconds: number;
+  radarNowcast: RadarNowcastTelemetry;
+  minuteInHour?: number;
+}): ArrivalDistribution {
+  const { hourly, currIdx, nowUtcMs, utcOffsetSeconds, radarNowcast } = params;
+  const slice = hourly.slice(currIdx, currIdx + 5);
+  const minInHour =
+    params.minuteInHour ??
+    Math.max(0, Math.min(59, new Date(nowUtcMs + utcOffsetSeconds * 1000).getUTCMinutes()));
+
+  // Smooth cosine interpolation of baseline hourly probabilities anchored at hour midpoints
+  const interpBaseline = (offsetMin: number): { prob: number; mm: number } => {
+    if (!slice.length) return { prob: 0, mm: 0 };
+    const absHourPos = (minInHour + offsetMin) / 60;
+    // Anchor each hour's probability at its center (h + 0.5)
+    const shifted = absHourPos - 0.5;
+    const i0 = clampVal(Math.floor(shifted), 0, slice.length - 1);
+    const i1 = clampVal(i0 + 1, 0, slice.length - 1);
+    const frac = clampVal(shifted - i0, 0, 1);
+    const smooth = 0.5 - 0.5 * Math.cos(Math.PI * frac);
+    const p = slice[i0].consensusRainProb * (1 - smooth) + slice[i1].consensusRainProb * smooth;
+    const mm = slice[i0].precipMm * (1 - smooth) + slice[i1].precipMm * smooth;
+    return { prob: clampVal(p / 100, 0, 0.98), mm: Math.max(0, mm) };
+  };
+
+  const verdict = radarNowcast.verdict;
+  const distKm = radarNowcast.nearestUpwindKm;
+  const etaMin = radarNowcast.rainEtaMinutes;
+  const overheadDbz = radarNowcast.overheadDbz;
+  const approachingDbz = radarNowcast.approachingDbz1h;
+  const speedKmh = Math.max(8, radarNowcast.steeringSpeedKmh || 18);
+
+  const rawPoints: ArrivalDistributionPoint[] = [];
+  const offsets = Array.from({ length: 13 }, (_, idx) => idx * 15); // 0..180 min
+
+  // Check if any upcoming 2h hour is strictly locked WILL_RAIN
+  const hasNearWillRain = slice.slice(0, 2).some((h) => h.rainVerdict === 'WILL_RAIN');
+
+  for (const offsetMin of offsets) {
+    const base = interpBaseline(offsetMin);
+    let radarWave = 0;
+    let combined = base.prob;
+
+    if (verdict === 'confirmed_overhead' && overheadDbz >= 25) {
+      const amp = clampVal(0.76 + (overheadDbz - 25) / 55, 0.76, 0.96);
+      const sigma = 38;
+      radarWave = amp * Math.exp(-0.5 * Math.pow(offsetMin / sigma, 2));
+      combined = Math.max(base.prob, 1 - (1 - base.prob * 0.6) * (1 - radarWave));
+    } else if (verdict === 'approaching') {
+      const mu = clampVal(
+        etaMin != null ? etaMin : distKm != null ? (distKm / speedKmh) * 60 : 45,
+        15,
+        140
+      );
+      const dEff = distKm != null ? distKm : (mu / 60) * speedKmh;
+      // Progressive proximity amplitude: closer storm = sharper, taller peak!
+      const distAmp = clampVal(0.32 + 0.58 * Math.exp(-Math.max(0, dEff - 4) / 28), 0.3, 0.93);
+      const dbzMult = approachingDbz >= 45 ? 1.06 : approachingDbz >= 35 ? 1.0 : 0.85;
+      const peakAmp = clampVal(distAmp * dbzMult, 0.28, 0.94);
+
+      // Right-skewed advection-dispersion bell (narrower leading edge, gentler trailing stratiform tail)
+      const sigmaLeft = Math.max(16, 0.34 * mu);
+      const sigmaRight = Math.max(22, 0.44 * mu);
+      const sigma = offsetMin <= mu ? sigmaLeft : sigmaRight;
+      radarWave = peakAmp * Math.exp(-0.5 * Math.pow((offsetMin - mu) / sigma, 2));
+
+      // When overhead is currently dry/light (<24 dBZ) and ETA >= 25 min, keep t=0 honestly low
+      // so the curve visually ramps UP as the storm closes in!
+      let effBase = base.prob;
+      if (overheadDbz < 24 && mu >= 25 && offsetMin < mu * 0.55) {
+        const dryNowAnchor = clampVal(0.55 + 0.45 * (offsetMin / (mu * 0.55)), 0.55, 1.0);
+        effBase *= dryNowAnchor;
+      }
+
+      combined = 1 - (1 - effBase * 0.68) * (1 - radarWave);
+
+      // Honesty envelope: if storm is still > 12 km away and not locked WILL_RAIN, keep peak <= 72% (below strict lock)
+      if (!hasNearWillRain && dEff > 12) {
+        combined = Math.min(combined, 0.72);
+      }
+    } else if (verdict === 'dry_veto') {
+      // Clear sky overhead & 45 km upwind -> suppress first 45-60 min smoothly
+      const clearDamp = 0.45 + 0.55 * clampVal(offsetMin / 75, 0, 1);
+      combined = base.prob * clearDamp;
+    }
+
+    const probPct = Math.round(clampVal(combined, 0, 0.97) * 100);
+    const wavePct = Math.round(clampVal(radarWave, 0, 0.96) * 100);
+    const estMm = Number(
+      Math.max(
+        base.mm * (combined / Math.max(0.15, base.prob || 0.15)),
+        radarWave >= 0.45 ? (approachingDbz >= 45 ? 3.2 : approachingDbz >= 35 ? 1.4 : 0.5) * radarWave : 0
+      ).toFixed(2)
+    );
+
+    rawPoints.push({
+      offsetMin,
+      timeLabel: formatOffsetLocalTime(nowUtcMs, utcOffsetSeconds, offsetMin),
+      rainProbPct: probPct,
+      baselineProbPct: Math.round(base.prob * 100),
+      radarWavePct: wavePct,
+      expectedMmPerHr: estMm,
+      phase: 'baseline',
+    });
+  }
+
+  // Locate peak point across the 3-hour curve and assign human-readable phases
+  let peakIdx = 0;
+  for (let i = 1; i < rawPoints.length; i++) {
+    if (rawPoints[i].rainProbPct > rawPoints[peakIdx].rainProbPct) {
+      peakIdx = i;
+    }
+  }
+  const peakPt = rawPoints[peakIdx] ?? {
+    offsetMin: 0,
+    timeLabel: formatOffsetLocalTime(nowUtcMs, utcOffsetSeconds, 0),
+    rainProbPct: 0,
+  };
+  const nowPt = rawPoints[0] ?? peakPt;
+
+  const points: ArrivalDistributionPoint[] = rawPoints.map((pt, idx) => {
+    let phase: ArrivalDistributionPoint['phase'] = 'baseline';
+    if (verdict === 'confirmed_overhead' && idx <= 2) {
+      phase = 'overhead';
+    } else if (peakPt.rainProbPct >= 35 && idx === peakIdx) {
+      phase = 'peak_arrival';
+    } else if (peakPt.rainProbPct >= 35 && idx < peakIdx && peakPt.rainProbPct - nowPt.rainProbPct >= 8) {
+      phase = 'ramping';
+    } else if (peakPt.rainProbPct >= 35 && idx > peakIdx && pt.rainProbPct < peakPt.rainProbPct - 6) {
+      phase = 'trailing';
+    }
+    return { ...pt, phase };
+  });
+
+  const vectorLabel = slice[0]?.kinematics?.cloudVectorLabel ?? `${speedKmh} km/h`;
+  let trend: ArrivalDistribution['trend'] = 'steady_dry';
+  let headline = 'Calm & mostly dry over the next 3 hours';
+  let caption = 'No active radar cells tracking overhead or upwind; probability remains low across the next 180 minutes.';
+
+  if (verdict === 'confirmed_overhead' && overheadDbz >= 25) {
+    trend = 'raining_now';
+    headline = `Active rain overhead now (${nowPt.rainProbPct}%) — easing after ${points[Math.min(points.length - 1, 4)].timeLabel}`;
+    caption = `Live Doppler detects ${overheadDbz} dBZ overhead (${radarNowcast.echoTrend}); curve peaks now and tapers as the cell moves ${vectorLabel}.`;
+  } else if (verdict === 'approaching' && peakPt.offsetMin > 0 && peakPt.rainProbPct - nowPt.rainProbPct >= 6) {
+    trend = 'rising_storm';
+    headline = `Storm approaching · Probability rises ${nowPt.rainProbPct}% → ${peakPt.rainProbPct}% around ${peakPt.timeLabel}`;
+    caption = `${overheadDbz < 24 ? `Dry/light overhead now (${overheadDbz} dBZ)` : `Leading edge (${overheadDbz} dBZ)`} · ${approachingDbz} dBZ cell ${distKm != null ? `${distKm.toFixed(1)} km` : 'upwind'} at ${speedKmh} km/h (${vectorLabel}). Probability climbs as distance shrinks, peaking near ETA ~${etaMin ?? peakPt.offsetMin} min.`;
+  } else if (peakPt.rainProbPct >= 38 && peakPt.offsetMin >= 30) {
+    trend = 'later_risk';
+    headline = `Low risk now (${nowPt.rainProbPct}%) · Builds toward ${peakPt.rainProbPct}% around ${peakPt.timeLabel}`;
+    caption = `Current hour stays drier while models/moisture indicate higher shower potential later in the 3-hour window (${vectorLabel}).`;
+  } else if (nowPt.rainProbPct >= 45 && rawPoints[rawPoints.length - 1].rainProbPct < nowPt.rainProbPct - 12) {
+    trend = 'clearing';
+    headline = `Rain risk tapering from ${nowPt.rainProbPct}% now → ${rawPoints[rawPoints.length - 1].rainProbPct}% by ${rawPoints[rawPoints.length - 1].timeLabel}`;
+    caption = `Highest rain chance is early in the window before conditions gradually dry out.`;
+  } else if (peakPt.rainProbPct >= 28) {
+    trend = 'later_risk';
+    headline = `Scattered watch (${nowPt.rainProbPct}%–${peakPt.rainProbPct}%) over the next 3 hours`;
+    caption = `Borderline shower signals without a tight locked radar cell — monitor live Doppler updates.`;
+  }
+
+  return {
+    points,
+    peakTimeLabel: peakPt.timeLabel,
+    peakOffsetMin: peakPt.offsetMin,
+    peakProbPct: peakPt.rainProbPct,
+    nowProbPct: nowPt.rainProbPct,
+    trend,
+    headline,
+    caption,
   };
 }

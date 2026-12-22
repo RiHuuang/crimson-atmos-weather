@@ -24,9 +24,11 @@ import {
   pointInPolygon,
 } from '../backupObservations.js';
 import {
+  buildArrivalDistributionTimeline,
   computeRompsLcl,
   evaluateSelectiveVerdict,
   fitCsgdFromEnsemble,
+  sampleCsgdPdfCurve,
 } from '../atmosphericPhysics.js';
 import { stepKalmanBias } from '../../src/lib/groundTruthKalman.js';
 import type { PreviousRunsPayload, RawUpstreamBundle } from '../upstreams.js';
@@ -1186,5 +1188,214 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
     }
     expect(state.biasOffset).toBeGreaterThan(0.05);
     expect(state.biasOffset).toBeLessThanOrEqual(0.18);
+  });
+
+  it('does NOT force WILL_RAIN from a crosswind 19 km METAR or flat-smeared m15 with dry 31% EPS (Pagedangan 13:34 regression)', () => {
+    const nowMs = Date.now();
+    const nowHourMs = Math.floor(nowMs / 3600_000) * 3600_000;
+    const nowHourIso = new Date(nowHourMs).toISOString().slice(0, 16);
+    const times = makeHourlyTimes(48, nowHourIso);
+    const models = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let mIdx = 0; mIdx < models.length; mIdx++) {
+      const m = models[mIdx];
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 29);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 24);
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 76);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 65);
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 60);
+      // 2 of 4 sharp models light rain (50%), 2 dry
+      hourlyData[`precipitation_${m}`] = times.map((_, idx) => ((idx === 1 || idx === 2) && mIdx < 2 ? 0.5 : 0));
+      hourlyData[`wind_speed_10m_${m}`] = times.map(() => 14);
+      hourlyData[`wind_direction_10m_${m}`] = times.map(() => 260); // W -> E flow!
+    }
+
+    // Only 31% of EPS members wet (69% DRY!)
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 40; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_gfs`] = times.map((_, idx) =>
+        (idx === 1 || idx === 2) && k <= 12 ? 0.5 : 0
+      );
+    }
+
+    // Flat-smeared coarse m15 blocks (0.48 x 4 for +0h, 0.08 x 4 for +1h -> sum 0.32 >= 0.25!)
+    const m15Times: string[] = [];
+    const m15Precip: number[] = [];
+    for (let step = 1; step <= 8; step++) {
+      const t = new Date(nowHourMs + step * 15 * 60_000).toISOString().slice(0, 16);
+      m15Times.push(t);
+      m15Precip.push(step <= 4 ? 0.48 : 0.08);
+    }
+
+    // WIII Soekarno-Hatta 19 km due NORTH (bearing 2 deg -> crosswind to 260 deg W->E flow!)
+    const crosswindMetar = parseMetarObservation(
+      {
+        icaoId: 'WIII',
+        name: 'Soekarno-Hatta',
+        obsTime: Math.floor(nowMs / 1000) - 600,
+        rawOb: 'METAR WIII 220600Z 26008KT 4000 +RA 26/25 Q1008',
+        temp: 26,
+        dewp: 25,
+        wxString: '+RA',
+      },
+      19.0,
+      nowMs,
+      2 // Due North -> 102 deg crosswind from 260 deg W->E steering!
+    );
+    expect(crosswindMetar?.compassFromUser).toBe('N');
+
+    const fused = fuseWeatherSources(
+      {
+        multiModel: {
+          latitude: -6.295,
+          longitude: 106.645,
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          hourly: hourlyData,
+        },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: {
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          minutely_15: { time: m15Times, precipitation: m15Precip, rain: m15Precip },
+        },
+        airQuality: null,
+        metNorway: null,
+        bmkg: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: {
+          coverageActive: true,
+          overheadDbz: 22,
+          approachingDbz1h: 55,
+          nearestUpwindKm: 18.2,
+          steeringSpeedKmh: 22,
+          steeringFromDeg: 257,
+          rainEtaMinutes: 49,
+          opticalFlowSpeedKmh: 22.2,
+          opticalFlowToDeg: 81,
+          motionSource: 'radar_optical_flow',
+          echoTrend: 'intensifying',
+          verdict: 'approaching',
+          summary: '55 dBZ storm 18.2 km upwind · ETA ~49 min',
+          sampledAt: new Date(nowMs).toISOString(),
+        },
+        spatialRing: null,
+        upperAir: null,
+        backupObservations: { ...emptyBackupObservations(false), metar: crosswindMetar },
+        previousRuns: null,
+        backtestPeriodLabel: 'Pagedangan 13:34 regression',
+      },
+      { name: 'Pagedangan', country: 'Indonesia', latitude: -6.295, longitude: 106.645 }
+    );
+
+    // Neither current hour (+0h) nor next hour (+1h) should falsely scream WILL_RAIN!
+    expect(fused.hourly[0].rainVerdict).not.toBe('WILL_RAIN');
+    expect(fused.hourly[1].rainVerdict).not.toBe('WILL_RAIN');
+    expect(fused.hourly[1].consensusRainProb).toBeLessThanOrEqual(72);
+    expect(fused.hourly[0].judgementGates.some((g) => g.id === 'metar' && g.detail.includes('crosswind'))).toBe(true);
+  });
+
+  it('builds a progressive Storm Arrival Distribution Curve & valid CSGD PDF density curve', () => {
+    const baseMs = Date.UTC(2026, 11, 22, 6, 35, 0); // 13:35 WIB
+    const mockHourly = [0, 1, 2, 3, 4].map((h) => ({
+      epochMs: Date.UTC(2026, 11, 22, 6 + h, 0, 0),
+      consensusRainProb: h === 1 ? 46 : 24,
+      precipMm: h === 1 ? 0.6 : 0.1,
+      rainVerdict: (h === 1 ? 'RAIN_WATCH' : 'DRY') as 'RAIN_WATCH' | 'DRY',
+      kinematics: {
+        cloudSpeedKmh: 22,
+        cloudFromDeg: 257,
+        cloudToDeg: 77,
+        cloudVectorLabel: 'W → E · 22 km/h',
+        steeringLayerSource: '700_850hpa' as const,
+        airConvergence1e5: 0.5,
+        airMotionState: 'neutral' as const,
+        cloudBaseLclM: 680,
+        lclTempC: 24,
+        lclPressureHpa: 935,
+        cin: 10,
+        freezingLevelM: 4800,
+        microphysicsRegime: 'warm_coalescence' as const,
+        rh850Pct: 80,
+        rh700Pct: 62,
+        lapseRate850To700C: 5.5,
+        upwindAdvectionSignal: 0.4,
+        rainEtaMinutes: 49,
+        mathSummary: 'Test',
+      },
+    }));
+
+    const farStorm = buildArrivalDistributionTimeline({
+      hourly: mockHourly,
+      currIdx: 0,
+      nowUtcMs: baseMs,
+      utcOffsetSeconds: 7 * 3600,
+      minuteInHour: 35,
+      radarNowcast: {
+        coverageActive: true,
+        overheadDbz: 15,
+        approachingDbz1h: 46,
+        nearestUpwindKm: 26,
+        steeringSpeedKmh: 22,
+        steeringFromDeg: 257,
+        rainEtaMinutes: 71,
+        opticalFlowSpeedKmh: 22,
+        opticalFlowToDeg: 77,
+        motionSource: 'radar_optical_flow',
+        echoTrend: 'intensifying',
+        verdict: 'approaching',
+        summary: 'Far storm',
+        sampledAt: new Date(baseMs).toISOString(),
+      },
+    });
+
+    const closeStorm = buildArrivalDistributionTimeline({
+      hourly: mockHourly,
+      currIdx: 0,
+      nowUtcMs: baseMs,
+      utcOffsetSeconds: 7 * 3600,
+      minuteInHour: 35,
+      radarNowcast: {
+        coverageActive: true,
+        overheadDbz: 20,
+        approachingDbz1h: 46,
+        nearestUpwindKm: 9,
+        steeringSpeedKmh: 22,
+        steeringFromDeg: 257,
+        rainEtaMinutes: 25,
+        opticalFlowSpeedKmh: 22,
+        opticalFlowToDeg: 77,
+        motionSource: 'radar_optical_flow',
+        echoTrend: 'intensifying',
+        verdict: 'approaching',
+        summary: 'Close storm',
+        sampledAt: new Date(baseMs).toISOString(),
+      },
+    });
+
+    expect(farStorm.points.length).toBe(13);
+    // Dry overhead now -> probability climbs progressively toward Peak ETA!
+    expect(farStorm.peakProbPct).toBeGreaterThan(farStorm.nowProbPct + 12);
+    expect(farStorm.peakOffsetMin).toBeGreaterThanOrEqual(45);
+    expect(farStorm.peakOffsetMin).toBeLessThanOrEqual(90);
+    expect(farStorm.trend).toBe('rising_storm');
+    // Closer storm produces a STRICTLY higher peak probability than a distant storm!
+    expect(closeStorm.peakProbPct).toBeGreaterThan(farStorm.peakProbPct);
+
+    // CSGD PDF curve check
+    const csgd = fitCsgdFromEnsemble(
+      [...Array.from({ length: 65 }, () => 0), ...Array.from({ length: 35 }, (_, i) => 0.3 + i * 0.1)],
+      0.6
+    );
+    const pdf = sampleCsgdPdfCurve(csgd, 2.4, 24);
+    expect(pdf.points.length).toBe(24);
+    expect(pdf.drySpikePct).toBe(csgd.dryProbPct);
+    expect(pdf.wetAreaPct).toBe(100 - csgd.dryProbPct);
+    expect(pdf.points.every((p) => Number.isFinite(p.density) && p.density >= 0 && p.normDensity <= 1)).toBe(true);
+    expect(pdf.points.some((p) => p.tier === 'drizzle')).toBe(true);
+    expect(pdf.points.some((p) => p.tier === 'rain')).toBe(true);
+    expect(pdf.points.some((p) => p.tier === 'heavy')).toBe(true);
   });
 });

@@ -42,6 +42,42 @@ export interface CsgdCalibration {
   shiftDelta: number;
 }
 
+export interface ArrivalDistributionPoint {
+  offsetMin: number;
+  timeLabel: string;
+  rainProbPct: number;
+  baselineProbPct: number;
+  radarWavePct: number;
+  expectedMmPerHr: number;
+  phase: 'overhead' | 'ramping' | 'peak_arrival' | 'trailing' | 'baseline';
+}
+
+export interface ArrivalDistribution {
+  points: ArrivalDistributionPoint[];
+  peakTimeLabel: string;
+  peakOffsetMin: number;
+  peakProbPct: number;
+  nowProbPct: number;
+  trend: 'rising_storm' | 'raining_now' | 'clearing' | 'steady_dry' | 'later_risk';
+  headline: string;
+  caption: string;
+}
+
+export interface CsgdPdfPoint {
+  mmPerHr: number;
+  density: number;
+  normDensity: number;
+  tier: 'drizzle' | 'rain' | 'heavy';
+}
+
+export interface CsgdPdfCurve {
+  drySpikePct: number;
+  wetAreaPct: number;
+  maxMmAxis: number;
+  points: CsgdPdfPoint[];
+  modeMmPerHr: number;
+}
+
 export type SourceCategory =
   | 'Global NWP (1h Sharp)'
   | 'Global NWP'
@@ -106,6 +142,8 @@ export interface MetarObservation {
   icaoId: string;
   stationName: string;
   distanceKm: number;
+  bearingFromUserDeg?: number | null;
+  compassFromUser?: string | null;
   observedAt: string;
   ageMinutes: number;
   rawOb: string;
@@ -354,6 +392,7 @@ export interface FusedWeatherResponse {
   fetchedAt: string;
   current: CurrentConditions;
   nextRainAlert: NextRainAlert;
+  arrivalDistribution: ArrivalDistribution;
   minutely15: Minutely15Point[];
   hourly: HourlyConsensusPoint[];
   daily: DailyConsensusPoint[];

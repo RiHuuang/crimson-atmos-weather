@@ -359,10 +359,26 @@ function cleanStationShortName(icaoId: string, name?: string): string {
   return name.split(',')[0].replace(/^[^/]+\//, '').trim() || icaoId;
 }
 
+function computeBearingDeg(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rad = Math.PI / 180;
+  const dLon = (lon2 - lon1) * rad;
+  const y = Math.sin(dLon) * Math.cos(lat2 * rad);
+  const x =
+    Math.cos(lat1 * rad) * Math.sin(lat2 * rad) -
+    Math.sin(lat1 * rad) * Math.cos(lat2 * rad) * Math.cos(dLon);
+  return Math.round(((Math.atan2(y, x) * 180) / Math.PI + 360) % 360);
+}
+
+function bearingToCompass8(deg: number): string {
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  return dirs[Math.round((((deg % 360) + 360) % 360) / 45) % 8];
+}
+
 export function parseMetarObservation(
   raw: RawAwcMetar,
   distanceKm: number,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  bearingFromUserDeg: number | null = null
 ): MetarObservation | null {
   const icaoId = (raw.icaoId ?? '').trim().toUpperCase();
   const rawOb = (raw.rawOb ?? '').trim();
@@ -429,10 +445,23 @@ export function parseMetarObservation(
     condText = `Dry ${cloudToken}`;
   }
 
+  const compassFromUser =
+    bearingFromUserDeg != null && Number.isFinite(bearingFromUserDeg)
+      ? bearingToCompass8(bearingFromUserDeg)
+      : null;
+  const distTag = compassFromUser
+    ? `${roundedDist.toFixed(0)} km ${compassFromUser}`
+    : `${roundedDist.toFixed(0)} km`;
+
   return {
     icaoId,
     stationName,
     distanceKm: roundedDist,
+    bearingFromUserDeg:
+      bearingFromUserDeg != null && Number.isFinite(bearingFromUserDeg)
+        ? Math.round(((bearingFromUserDeg % 360) + 360) % 360)
+        : null,
+    compassFromUser,
     observedAt: new Date(obsMs).toISOString(),
     ageMinutes,
     rawOb,
@@ -440,7 +469,7 @@ export function parseMetarObservation(
     dewPointC: raw.dewp != null ? Number(raw.dewp.toFixed(1)) : null,
     status,
     wxTokens: tokens,
-    summary: `${icaoId} ${stationName} (${roundedDist.toFixed(0)} km): ${condText}${tempPart}`,
+    summary: `${icaoId} ${stationName} (${distTag}): ${condText}${tempPart}`,
   };
 }
 
@@ -470,7 +499,8 @@ export async function fetchNearestMetar(lat: number, lon: number): Promise<Metar
     if (r.lat == null || r.lon == null) continue;
     const distKm = haversineKm(lat, lon, r.lat, r.lon);
     if (distKm > 38) continue;
-    const parsed = parseMetarObservation(r, distKm, nowMs);
+    const bearingDeg = computeBearingDeg(lat, lon, r.lat, r.lon);
+    const parsed = parseMetarObservation(r, distKm, nowMs, bearingDeg);
     if (!parsed) continue;
     const existing = latestByStation.get(parsed.icaoId);
     if (!existing || parsed.ageMinutes < existing.ageMinutes) {

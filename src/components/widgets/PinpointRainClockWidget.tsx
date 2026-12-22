@@ -21,6 +21,7 @@ import {
   type GroundTruthCategory,
 } from '../../lib/groundTruthKalman';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
+import { RainDistributionCharts } from './RainDistributionCharts';
 import { EASE_BACK_OUT, EASE_IN_OUT_QUINT, EASE_OUT_EXPO, type MotionFeelId } from '../../lib/motionPresets';
 import { formatTemp } from '../../lib/weatherUtils';
 
@@ -228,48 +229,15 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                 </div>
               )}
 
-              {/* CSGD 3-Tier Intensity Probabilities + Yr.no-Style Uncertainty Range Bar */}
-              <div className="mt-2 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/65 p-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-[9.5px]">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-semibold text-[var(--text-muted)]">CSGD Tiers:</span>
-                    <span className="font-mono-num text-[var(--accent-warm)]" title="Probability of wet-skin drizzle onset >= 0.05 mm/h">
-                      Drizzle ≥0.05mm: <strong>{activeHour.csgd.drizzleOnsetProbPct}%</strong>
-                    </span>
-                    <span className="font-mono-num text-[var(--rain-ice)]" title="Probability of WMO/NWS measurable rain >= 0.254 mm/h">
-                      Rain ≥0.25mm: <strong>{activeHour.csgd.measurableRainProbPct}%</strong>
-                    </span>
-                    <span className="font-mono-num text-[#FF9DB5]" title="Probability of moderate-to-heavy downpour >= 2.5 mm/h">
-                      Heavy ≥2.5mm: <strong>{activeHour.csgd.heavyRainProbPct}%</strong>
-                    </span>
-                  </div>
-                  <span className="font-mono-num text-[var(--text-muted)]">
-                    Yr-Range p25–p75: {activeHour.precipP25Mm.toFixed(1)}–{activeHour.precipP75Mm.toFixed(1)} mm
-                  </span>
-                </div>
-                {/* Translucent p10-p90 outer + p25-p75 inner rainfall bar */}
-                {(() => {
-                  const scaleMax = Math.max(4, activeHour.precipP90Mm * 1.15);
-                  const pct = (v: number) => Math.min(100, (v / scaleMax) * 100);
-                  return (
-                    <div className="relative mt-1.5 h-2 w-full overflow-hidden rounded-full bg-white/[0.06]">
-                      <div
-                        className="absolute top-0 bottom-0 rounded-full bg-[#7CE8FF]/25"
-                        style={{
-                          left: `${pct(activeHour.precipP10Mm)}%`,
-                          width: `${Math.max(2, pct(activeHour.precipP90Mm) - pct(activeHour.precipP10Mm))}%`,
-                        }}
-                      />
-                      <div
-                        className="absolute top-0 bottom-0 rounded-full bg-[#7CE8FF]/70"
-                        style={{
-                          left: `${pct(activeHour.precipP25Mm)}%`,
-                          width: `${Math.max(2, pct(activeHour.precipP75Mm) - pct(activeHour.precipP25Mm))}%`,
-                        }}
-                      />
-                    </div>
-                  );
-                })()}
+              {/* Interactive Storm-Arrival Probability Curve & CSGD Intensity Distribution Graphics */}
+              <div className="mt-2.5">
+                <RainDistributionCharts
+                  arrival={data.arrivalDistribution}
+                  activeHour={activeHour}
+                  strictThresholdPct={data.backtest.calibratedThresholdPct}
+                  costLossProfile={costLossProfile}
+                  showArrivalCurve={selectedDate === data.daily[0]?.date}
+                />
               </div>
 
               {/* 7-Gate Judgement Scorecard Pills */}
