@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Activity,
+  ArrowLeft,
   LayoutGrid,
   Loader2,
   MapPin,
@@ -9,6 +10,7 @@ import {
   Palette,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   Smartphone,
   Sparkles,
   X,
@@ -35,10 +37,8 @@ import type {
   GeocodeResult,
   HourlyConsensusPoint,
 } from './types/weather';
-import { COST_LOSS_PRESETS } from '../server/atmosphericPhysics';
 import {
   EASE_IN_ACCEL,
-  EASE_IN_OUT_QUINT,
   EASE_OUT_EXPO,
   MAROON_THEMES,
   TACTILE_SPRING,
@@ -78,17 +78,18 @@ type ExpandedWidgetId =
 
 const PRESET_CITIES: GeocodeResult[] = WEST_JAVA_PRESET_CITIES;
 
+// Content-first defaults: keep heavy backend telemetry (physics & model audit) out of the main forecast view
 const DEFAULT_VISIBLE_WIDGETS: Record<string, boolean> = {
   hero: true,
   rainClock: true,
   sevenDay: true,
-  audit: true,
   radar: true,
-  physics: true,
   wind: true,
   aqi: true,
   atmo: true,
   sun: true,
+  audit: false,
+  physics: false,
 };
 
 function readInitialQueryParams() {
@@ -117,6 +118,9 @@ function readInitialQueryParams() {
 
 export default function App() {
   const initialParams = useMemo(() => readInitialQueryParams(), []);
+  const settingsPopoverId = useId();
+  const settingsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [fallbackMenuOpen, setFallbackMenuOpen] = useState(false);
 
   const [themeId, setThemeId] = useState<MaroonThemeId>(() => {
     if (initialParams.theme) return initialParams.theme;
@@ -139,7 +143,7 @@ export default function App() {
   });
   const [visibleWidgets, setVisibleWidgets] = useState<Record<string, boolean>>(() => {
     try {
-      const saved = localStorage.getItem('crimson-visible-widgets');
+      const saved = localStorage.getItem('crimson-visible-widgets-v2');
       return saved ? { ...DEFAULT_VISIBLE_WIDGETS, ...JSON.parse(saved) } : DEFAULT_VISIBLE_WIDGETS;
     } catch {
       return DEFAULT_VISIBLE_WIDGETS;
@@ -197,7 +201,7 @@ export default function App() {
   const [searchResults, setSearchResults] = useState<GeocodeResult[]>([]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searching, setSearching] = useState(false);
-  const searchBoxRef = useRef<HTMLDivElement | null>(null);
+  const searchBoxRef = useRef<HTMLElement | null>(null);
   const userPickedCityRef = useRef(false);
   const [locatingGps, setLocatingGps] = useState(false);
 
@@ -231,7 +235,7 @@ export default function App() {
   }, [costLossProfile]);
 
   useEffect(() => {
-    localStorage.setItem('crimson-visible-widgets', JSON.stringify(visibleWidgets));
+    localStorage.setItem('crimson-visible-widgets-v2', JSON.stringify(visibleWidgets));
   }, [visibleWidgets]);
 
   const fetchWeather = useCallback(async (city: GeocodeResult, forceRefresh = false) => {
@@ -396,6 +400,30 @@ export default function App() {
     setVisibleWidgets((prev) => ({ ...prev, [id]: prev[id] === false }));
   };
 
+  const closeSettingsPopover = () => {
+    const el = settingsPopoverRef.current as (HTMLDivElement & { hidePopover?: () => void }) | null;
+    if (el && typeof el.hidePopover === 'function') {
+      try {
+        el.hidePopover();
+      } catch {
+        // Already closed
+      }
+    }
+    setFallbackMenuOpen(false);
+  };
+
+  const toggleSettingsPopover = () => {
+    const el = settingsPopoverRef.current as (HTMLDivElement & { togglePopover?: () => void }) | null;
+    if (el && typeof el.togglePopover === 'function') {
+      el.togglePopover();
+    } else {
+      setFallbackMenuOpen((prev) => !prev);
+    }
+  };
+
+  const supportsNativePopover =
+    typeof HTMLElement !== 'undefined' && Object.hasOwn(HTMLElement.prototype, 'popover');
+
   // Standalone Floating Mini-Widget Popout Route (?widget=square|rain-pill|duo|week)
   if (initialParams.widget) {
     return (
@@ -409,8 +437,8 @@ export default function App() {
           />
         ) : (
           <div className="maroon-glass flex items-center gap-3 rounded-3xl px-6 py-4 text-sm text-[var(--text-secondary)]">
-            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-warm)]" />
-            Fusing 15 weather sources…
+            <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />
+            Loading forecast…
           </div>
         )}
       </div>
@@ -419,287 +447,326 @@ export default function App() {
 
   return (
     <div className="bg-grain relative min-h-screen pb-14">
-      <div className="relative z-10 mx-auto flex max-w-[1380px] flex-col gap-5 px-4 pt-[max(1rem,env(safe-area-inset-top,0px))] sm:px-6 lg:px-8">
-        {/* Top Floating Maroon-Glass Command Bar */}
-        <motion.header
-          initial={{ opacity: 0, y: -14 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
-          className="maroon-glass sticky top-[calc(env(safe-area-inset-top,0px)+0.5rem)] z-40 flex flex-col gap-3 rounded-[26px] p-3 lg:flex-row lg:items-center lg:justify-between"
-        >
-          {/* Brand + Search */}
-          <div className="flex flex-1 flex-wrap items-center gap-3">
-            <div className="flex items-center gap-2.5 pl-1 pr-2">
-              <div className="flex h-9 w-9 items-center justify-center rounded-2xl bg-gradient-to-br from-[#D9385A] via-[#800020] to-[#3B0614] shadow-[0_6px_18px_rgba(217,56,90,0.45)]">
-                <Sparkles className="h-4.5 w-4.5 text-[#FFF3EE]" />
+      <div className="relative z-10 mx-auto flex max-w-[1280px] flex-col gap-4 px-4 pt-[max(0.75rem,env(safe-area-inset-top,0px))] sm:px-6 lg:px-8">
+        {/* Compact Single-Row Scroll-Aware Header */}
+        <header className="crimson-top-bar maroon-glass sticky top-[calc(env(safe-area-inset-top,0px)+0.5rem)] z-40 flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 sm:px-3">
+          {/* Brand */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('dashboard')}
+            className="flex shrink-0 items-center gap-2 rounded-xl pr-1 text-left cursor-pointer"
+            aria-label="Crimson Atmos home"
+          >
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#D9385A] via-[#800020] to-[#3B0614] shadow-[0_6px_16px_rgba(217,56,90,0.4)]">
+              <Sparkles className="h-4 w-4 text-[#FFF3EE]" aria-hidden="true" />
+            </div>
+            <div className="hidden md:block leading-tight">
+              <div className="font-display text-sm font-bold tracking-tight text-[var(--text-primary)]">
+                Crimson Atmos
               </div>
-              <div className="hidden sm:block leading-tight">
-                <div className="font-display text-sm font-bold tracking-tight text-[var(--text-primary)]">
-                  Crimson Atmos
-                </div>
-                <div className="text-[10px] font-medium text-[var(--accent-warm)]">
-                  West Java · BMKG + 206-EPS
-                </div>
+              <div className="text-[10px] font-medium text-[var(--accent-warm)]">
+                Rain Forecast
               </div>
             </div>
+          </button>
 
-            {/* Instant Search Box */}
-            <div ref={searchBoxRef} className="relative flex-1 min-w-[200px] max-w-[360px]">
-              <div className="flex items-center gap-2 rounded-2xl border border-[var(--border-subtle)] bg-[#14040A]/75 px-3 py-2 focus-within:border-[var(--border-strong)] transition-colors">
-                <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                <input
-                  type="text"
-                  value={query}
-                  onFocus={() => setSearchOpen(true)}
-                  onChange={(e) => {
-                    setQuery(e.target.value);
-                    setSearchOpen(true);
-                  }}
-                  placeholder="Search any city worldwide…"
-                  className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
-                />
-                {searching && <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-warm)]" />}
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery('')}
-                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                    aria-label="Clear search"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-
-              <AnimatePresence>
-                {searchOpen && (searchResults.length > 0 || query.trim().length < 2) && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                    transition={{ duration: 0.2, ease: EASE_OUT_EXPO }}
-                    className="maroon-glass absolute inset-x-0 top-11 z-50 overflow-hidden rounded-2xl p-1.5 shadow-2xl"
-                  >
-                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                      {query.trim().length < 2 ? 'West Java Hubs (BMKG Stations)' : 'West Java & Global Results'}
-                    </div>
-                    {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
-                      <button
-                        key={`${city.name}-${city.latitude}-${city.longitude}`}
-                        type="button"
-                        onClick={() => handleChooseCity(city)}
-                        className="flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--maroon-primary)]/55 cursor-pointer"
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--accent-warm)]" />
-                          <span className="truncate font-semibold text-[var(--text-primary)]">
-                            {city.name}
-                          </span>
-                        </span>
-                        <span className="truncate text-[10px] text-[var(--text-secondary)]">
-                          {city.admin1 ? `${city.admin1}, ` : ''}
-                          {city.country}
-                        </span>
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
+          {/* Semantic City Search */}
+          <search ref={searchBoxRef} className="relative flex-1 min-w-0 max-w-[420px]">
+            <div className="flex min-h-[40px] items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/75 px-3 focus-within:border-[var(--border-strong)] transition-colors">
+              <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
+              <label htmlFor="city-search-input" className="sr-only">
+                Search city
+              </label>
+              <input
+                id="city-search-input"
+                type="search"
+                value={query}
+                onFocus={() => setSearchOpen(true)}
+                onChange={(e) => {
+                  setQuery(e.target.value);
+                  setSearchOpen(true);
+                }}
+                placeholder="Search city…"
+                className="w-full min-w-0 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+              />
+              {searching && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />}
+              {query && (
+                <button
+                  type="button"
+                  onClick={() => setQuery('')}
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  aria-label="Clear search"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
             </div>
 
-            <motion.button
+            <AnimatePresence>
+              {searchOpen && (searchResults.length > 0 || query.trim().length < 2) && (
+                <motion.div
+                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                  className="maroon-glass absolute inset-x-0 top-12 z-50 overflow-hidden rounded-2xl p-1.5 shadow-2xl"
+                >
+                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                    {query.trim().length < 2 ? 'Quick Cities' : 'Search Results'}
+                  </div>
+                  {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
+                    <button
+                      key={`${city.name}-${city.latitude}-${city.longitude}`}
+                      type="button"
+                      onClick={() => handleChooseCity(city)}
+                      className="flex min-h-[40px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--maroon-primary)]/55 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--accent-warm)]" aria-hidden="true" />
+                        <span className="truncate font-semibold text-[var(--text-primary)]">
+                          {city.name}
+                        </span>
+                      </span>
+                      <span className="truncate text-[10px] text-[var(--text-secondary)]">
+                        {city.admin1 ? `${city.admin1}, ` : ''}
+                        {city.country}
+                      </span>
+                    </button>
+                  ))}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </search>
+
+          {/* Compact Action Controls */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
               type="button"
-              whileHover={{ scale: 1.04 }}
-              whileTap={{ scale: 0.95 }}
               onClick={handleUseMyLocation}
-              className={`maroon-chip inline-flex items-center gap-1.5 rounded-2xl px-3 py-2 text-[11px] font-semibold cursor-pointer ${
+              className={`maroon-chip inline-flex min-h-[40px] min-w-[40px] items-center justify-center gap-1.5 rounded-xl px-2.5 text-xs font-semibold cursor-pointer ${
                 selectedCity.source === 'gps'
                   ? 'border-[#5EF2B6]/45 text-[#DFFCF0]'
                   : 'text-[var(--text-primary)]'
               }`}
-              title="Acquire fresh high-accuracy GPS location"
+              aria-label="Use my current location"
             >
               {locatingGps ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--ok-mint)]" />
+                <Loader2 className="h-4 w-4 animate-spin text-[var(--ok-mint)]" aria-hidden="true" />
               ) : (
                 <Navigation
-                  className={`h-3.5 w-3.5 ${
+                  className={`h-4 w-4 ${
                     selectedCity.source === 'gps'
                       ? 'text-[var(--ok-mint)]'
                       : 'text-[var(--accent-warm)]'
                   }`}
+                  aria-hidden="true"
                 />
               )}
-              <span className="hidden sm:inline">
-                {locatingGps
-                  ? 'Locating…'
-                  : selectedCity.source === 'gps'
-                    ? selectedCity.accuracyMeters
-                      ? `GPS ±${selectedCity.accuracyMeters}m`
-                      : 'Precise GPS'
-                    : 'My Location'}
+              <span className="hidden sm:inline text-[11px]">
+                {locatingGps ? 'Locating…' : 'My Location'}
               </span>
-            </motion.button>
-          </div>
+            </button>
 
-          {/* Navigation Tabs & Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <nav className="relative flex items-center rounded-2xl border border-[var(--border-subtle)] bg-[#14040A]/75 p-1">
-              {(
-                [
-                  { id: 'dashboard' as const, label: 'Bento', icon: LayoutGrid },
-                  { id: 'studio' as const, label: 'Widgets & Motion', icon: Sparkles },
-                  { id: 'audit' as const, label: 'Judgement Audit', icon: Activity },
-                ]
-              ).map(({ id, label, icon: Icon }) => {
-                const active = activeTab === id;
-                return (
+            <button
+              type="button"
+              onClick={() => fetchWeather(selectedCity, true)}
+              className="maroon-chip flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-primary)] cursor-pointer"
+              aria-label="Refresh forecast"
+            >
+              <RefreshCw className={`h-4 w-4 ${refreshing ? 'animate-spin text-[var(--accent-warm)]' : ''}`} aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={supportsNativePopover ? undefined : toggleSettingsPopover}
+              {...(supportsNativePopover ? ({ popovertarget: settingsPopoverId } as Record<string, string>) : {})}
+              className="maroon-chip flex h-10 w-10 items-center justify-center rounded-xl text-[var(--text-primary)] cursor-pointer"
+              aria-label="Settings and views"
+              aria-haspopup="true"
+            >
+              <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </header>
+
+        {/* Native Popover Settings & Secondary Controls Sheet (with Fallback) */}
+        <div
+          id={settingsPopoverId}
+          ref={settingsPopoverRef}
+          {...(supportsNativePopover ? ({ popover: 'auto' } as Record<string, string>) : {})}
+          className={`crimson-popover ${!supportsNativePopover ? (fallbackMenuOpen ? 'fixed z-50 block' : 'hidden') : ''}`}
+        >
+          <div className="maroon-glass flex flex-col gap-3 rounded-2xl p-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold uppercase tracking-wider text-[var(--accent-warm)]">
+                Settings &amp; Views
+              </span>
+              <button
+                type="button"
+                onClick={closeSettingsPopover}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                aria-label="Close settings"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {/* View Switcher */}
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                View
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'dashboard' as const, label: 'Forecast', icon: LayoutGrid },
+                    { id: 'studio' as const, label: 'Widgets', icon: Sparkles },
+                    { id: 'audit' as const, label: 'Technical', icon: Activity },
+                  ]
+                ).map(({ id, label, icon: Icon }) => (
                   <button
                     key={id}
                     type="button"
-                    onClick={() => setActiveTab(id)}
-                    className={`relative z-10 inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-colors cursor-pointer ${
-                      active ? 'text-[#FFF3EE]' : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                    onClick={() => {
+                      setActiveTab(id);
+                      closeSettingsPopover();
+                    }}
+                    className={`flex min-h-[38px] flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-1.5 text-[11px] font-semibold transition cursor-pointer ${
+                      activeTab === id
+                        ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)] text-[#FFF3EE]'
+                        : 'border-[var(--border-subtle)] bg-white/[0.03] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                     }`}
                   >
-                    {active && (
-                      <motion.span
-                        layoutId="main-nav-pill"
-                        transition={{ duration: 0.3, ease: EASE_IN_OUT_QUINT }}
-                        className="absolute inset-0 -z-10 rounded-xl bg-gradient-to-r from-[var(--maroon-primary)] to-[#A8193B] shadow-md"
-                      />
-                    )}
-                    <Icon className="h-3.5 w-3.5" />
+                    <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>{label}</span>
                   </button>
-                );
-              })}
-            </nav>
+                ))}
+              </div>
+            </div>
 
-            <div className="flex items-center gap-1.5">
-              {/* Unit Toggle */}
+            {/* Units & Theme */}
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 onClick={() => setTempUnit((u) => (u === 'C' ? 'F' : 'C'))}
-                className="maroon-chip rounded-xl px-2.5 py-2 font-mono-num text-[11px] font-bold text-[var(--text-primary)] cursor-pointer"
-                title="Toggle Celsius / Fahrenheit"
+                className="maroon-chip min-h-[38px] rounded-xl font-mono-num text-xs font-bold text-[var(--text-primary)] cursor-pointer"
               >
                 °{tempUnit}
               </button>
               <button
                 type="button"
                 onClick={() => setWindUnit((u) => (u === 'kmh' ? 'mph' : 'kmh'))}
-                className="maroon-chip rounded-xl px-2.5 py-2 font-mono-num text-[10px] font-semibold text-[var(--text-secondary)] cursor-pointer"
-                title="Toggle km/h or mph"
+                className="maroon-chip min-h-[38px] rounded-xl font-mono-num text-xs font-semibold text-[var(--text-secondary)] cursor-pointer"
               >
                 {windUnit === 'mph' ? 'mph' : 'km/h'}
               </button>
-
-              {/* Maroon Palette Cycler */}
               <button
                 type="button"
                 onClick={cycleTheme}
-                className="maroon-chip inline-flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11px] font-semibold text-[var(--accent-warm)] cursor-pointer"
-                title="Cycle Maroon Palette"
+                className="maroon-chip inline-flex min-h-[38px] items-center justify-center gap-1 rounded-xl px-2 text-xs font-semibold text-[var(--accent-warm)] cursor-pointer"
               >
-                <Palette className="h-3.5 w-3.5" />
-                <span className="hidden xl:inline">
-                  {MAROON_THEMES.find((t) => t.id === themeId)?.name}
-                </span>
-              </button>
-
-              {/* Get Phone App Button */}
-              <motion.button
-                type="button"
-                whileHover={{ scale: 1.04 }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => setDownloadModalOpen(true)}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-strong)] bg-gradient-to-r from-[#D9385A] to-[#800020] px-3 py-2 text-[11px] font-bold text-[#FFF3EE] shadow-[0_6px_18px_rgba(217,56,90,0.35)] cursor-pointer"
-                title="Download Android APK or Install on iPhone"
-              >
-                <Smartphone className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Get Phone App</span>
-              </motion.button>
-
-              {/* Live Refresh */}
-              <button
-                type="button"
-                onClick={() => fetchWeather(selectedCity, true)}
-                className="maroon-chip flex h-8 w-8 items-center justify-center rounded-xl text-[var(--text-primary)] cursor-pointer"
-                title="Refresh all 15 open weather sources"
-                aria-label="Refresh weather"
-              >
-                <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-[var(--accent-warm)]' : ''}`} />
+                <Palette className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Theme</span>
               </button>
             </div>
-          </div>
-        </motion.header>
 
-        {/* Quick Preset City Strip + Richardson Cost–Loss Tolerance Switcher */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
-          <div className="flex items-center gap-2 overflow-x-auto">
-            {PRESET_CITIES.map((city) => {
-              const active = selectedCity.name.toLowerCase() === city.name.toLowerCase();
-              return (
-                <button
-                  key={city.name}
-                  type="button"
-                  onClick={() => handleChooseCity(city)}
-                  className={`shrink-0 rounded-full border px-3 py-1 text-[11px] font-semibold transition-all cursor-pointer ${
-                    active
-                      ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)]/80 text-[#FFF3EE]'
-                      : 'border-[var(--border-subtle)] bg-[#19050B]/60 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {city.name}
-                </button>
-              );
-            })}
-          </div>
+            {/* Rain Alert Sensitivity */}
+            <div className="flex flex-col gap-1">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                Rain alert sensitivity
+              </span>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: 'strict' as const, label: 'High' },
+                    { id: 'commute' as const, label: 'Balanced' },
+                    { id: 'outdoor' as const, label: 'Early' },
+                  ]
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => setCostLossProfile(m.id)}
+                    className={`min-h-[36px] rounded-xl border text-[11px] font-semibold transition cursor-pointer ${
+                      costLossProfile === m.id
+                        ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)] text-[#FFF3EE]'
+                        : 'border-[var(--border-subtle)] bg-white/[0.03] text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-          <div
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[#19050B]/75 p-0.5 text-[10px]"
-            title="Richardson Cost–Loss (C/L) alert tolerance & 3-state abstention mode"
-          >
-            <span className="px-2 font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-              Mode:
-            </span>
-            {(['strict', 'commute', 'outdoor'] as const).map((mode) => {
-              const cfg = COST_LOSS_PRESETS[mode];
-              const on = costLossProfile === mode;
-              return (
-                <button
-                  key={mode}
-                  type="button"
-                  onClick={() => setCostLossProfile(mode)}
-                  title={cfg.description}
-                  className={`rounded-full px-2.5 py-0.5 font-semibold transition cursor-pointer ${
-                    on
-                      ? 'bg-[var(--maroon-primary)] text-[#FFF3EE]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
-                  }`}
-                >
-                  {cfg.shortLabel}
-                </button>
-              );
-            })}
+            {/* Install App Button */}
+            <button
+              type="button"
+              onClick={() => {
+                closeSettingsPopover();
+                setDownloadModalOpen(true);
+              }}
+              className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-strong)] bg-gradient-to-r from-[#D9385A] to-[#800020] px-3 py-2 text-xs font-bold text-[#FFF3EE] cursor-pointer"
+            >
+              <Smartphone className="h-4 w-4" aria-hidden="true" />
+              <span>Install Phone App / PWA</span>
+            </button>
           </div>
         </div>
+
+        {/* Swipeable Quick City Strip */}
+        <div className="hour-scroller flex items-center gap-2 overflow-x-auto pb-1">
+          {PRESET_CITIES.map((city) => {
+            const active = selectedCity.name.toLowerCase() === city.name.toLowerCase();
+            return (
+              <button
+                key={city.name}
+                type="button"
+                aria-pressed={active}
+                onClick={() => handleChooseCity(city)}
+                className={`hour-snap-item min-h-[34px] shrink-0 rounded-full border px-3.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                  active
+                    ? 'border-[var(--border-strong)] bg-[var(--maroon-primary)]/80 text-[#FFF3EE]'
+                    : 'border-[var(--border-subtle)] bg-[#19050B]/60 text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                {city.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Secondary View Back Bar */}
+        {activeTab !== 'dashboard' && (
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('dashboard')}
+              className="maroon-chip inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-3 text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back to Forecast</span>
+            </button>
+            <span className="text-xs font-medium text-[var(--text-muted)]">
+              {activeTab === 'audit' ? 'Technical Model Breakdown' : 'Widgets & Appearance'}
+            </span>
+          </div>
+        )}
 
         {/* Error Banner */}
         {error && (
           <div className="rounded-2xl border border-[#D9385A]/50 bg-[#3B0A17]/80 px-4 py-3 text-xs text-[#FFD6DF]">
-            {error} — retry refresh to reconnect open weather feeds.
+            {error} — tap refresh to try again.
           </div>
         )}
 
         {/* Loading Skeleton */}
         {loading && !weather && (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
-            <div className="maroon-skeleton h-[310px] rounded-[28px] md:col-span-2" />
-            <div className="maroon-skeleton h-[310px] rounded-[28px] md:col-span-2" />
-            <div className="maroon-skeleton h-[360px] rounded-[28px] md:col-span-2" />
-            <div className="maroon-skeleton h-[230px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[280px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[320px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[340px] rounded-[28px] md:col-span-2" />
+            <div className="maroon-skeleton h-[240px] rounded-[28px] md:col-span-2" />
           </div>
         )}
 
@@ -712,7 +779,7 @@ export default function App() {
                 initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
                 exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.32, ease: EASE_OUT_EXPO }}
+                transition={{ duration: 0.28, ease: EASE_OUT_EXPO }}
                 className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4"
               >
                 {visibleWidgets.hero !== false && (
@@ -737,6 +804,7 @@ export default function App() {
                     costLossProfile={costLossProfile}
                     localStats={localStats}
                     onGroundTruthChange={setLocalStats}
+                    onOpenAudit={() => setActiveTab('audit')}
                     onExpand={() => setExpandedWidget('rainClock')}
                   />
                 )}
@@ -761,7 +829,7 @@ export default function App() {
                   />
                 )}
 
-                {visibleWidgets.physics !== false && (
+                {visibleWidgets.physics === true && (
                   <CloudMotionPhysicsWidget
                     data={weather}
                     selectedEpochMs={selectedEpochMs}
@@ -771,7 +839,7 @@ export default function App() {
                   />
                 )}
 
-                {visibleWidgets.audit !== false && (
+                {visibleWidgets.audit === true && (
                   <SourceConsensusAuditWidget
                     data={weather}
                     motionFeel={motionFeel}
@@ -837,18 +905,16 @@ export default function App() {
           </AnimatePresence>
         )}
 
-        {/* Footer Attribution & Official Severe-Warning Compliance (WMO / BMKG) */}
-        <footer className="mt-2 flex flex-col gap-1 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
+        {/* Minimal Footer */}
+        <footer className="mt-2 flex flex-col gap-1 border-t border-[var(--border-subtle)] pt-4 text-[11px] text-[var(--text-muted)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span>
-              v2.6 Engine: Warm-Rain CSGD Calibration · Multi-Tile Universal-Blue Doppler · Romps (2017) LCL · 3-State Cost–Loss · Official BMKG (33 adm4 + CAP 1.2) + 206-EPS + 11 Global NWP + MET Norway + METAR.
-            </span>
+            <span>Crimson Atmos v2.7 · Multi-source rain forecast</span>
             <span className="font-mono-num">
               {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
             </span>
           </div>
-          <span className="text-[9.5px] opacity-80">
-            Official Severe-Warning Compliance: Probabilistic forecasts complement and do not replace official life-and-property severe weather warnings issued by BMKG, NWS, or national meteorological authorities.
+          <span className="text-[10px] opacity-80">
+            Forecasts complement official severe weather advisories from BMKG and local authorities.
           </span>
         </footer>
       </div>
@@ -878,9 +944,9 @@ export default function App() {
                 type="button"
                 onClick={() => setExpandedWidget(null)}
                 aria-label="Close expanded widget"
-                className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[#250812]/90 text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer"
+                className="absolute right-4 top-4 z-20 flex h-9 w-9 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[#250812]/90 text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer"
               >
-                <X className="h-4 w-4" />
+                <X className="h-4 w-4" aria-hidden="true" />
               </button>
 
               {expandedWidget === 'hero' && (
@@ -903,6 +969,10 @@ export default function App() {
                   costLossProfile={costLossProfile}
                   localStats={localStats}
                   onGroundTruthChange={setLocalStats}
+                  onOpenAudit={() => {
+                    setExpandedWidget(null);
+                    setActiveTab('audit');
+                  }}
                   spanClass=""
                 />
               )}

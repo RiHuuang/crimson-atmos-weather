@@ -87,6 +87,8 @@
 }
 
 html {
+  container-type: scroll-state;
+  interpolate-size: allow-keywords;
   scroll-padding-top: calc(5.5rem + env(safe-area-inset-top, 0px));
   scroll-padding-bottom: calc(2rem + env(safe-area-inset-bottom, 0px));
 }
@@ -109,6 +111,149 @@ body {
   padding-left: env(safe-area-inset-left, 0px);
   padding-right: env(safe-area-inset-right, 0px);
   transition: background-color 480ms var(--ease-in-out-quint), color 320ms var(--ease-out-expo);
+}
+
+:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent-warm);
+  outline-offset: 2px;
+}
+
+/* Compact scroll-aware top bar (content-first noise reduction) */
+.crimson-top-bar {
+  transition: transform 240ms var(--ease-out-expo);
+}
+
+@container scroll-state((scrolled: bottom) and (scrollable: top)) {
+  .crimson-top-bar:not(:focus-within) {
+    transform: translateY(calc(-100% - 1rem));
+  }
+}
+
+/* Swipeable horizontal scroller with scroll-snap and scroll-driven edge fades */
+@property --fade-start {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+
+.hour-scroller {
+  scroll-snap-type: inline proximity;
+  scroll-padding-inline: 1.5rem;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  --fade-size: 1.75rem;
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+    linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+  animation: hour-fade-start linear both, hour-fade-end linear both;
+  animation-timeline: scroll(self inline);
+  animation-range: 0 var(--fade-size), calc(100% - var(--fade-size)) 100%;
+}
+
+.hour-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.hour-snap-item {
+  scroll-snap-align: start;
+}
+
+@keyframes hour-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes hour-fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
+}
+
+/* Native <details> / <summary> progressive disclosure with intrinsic height animation */
+.crimson-disclosure-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  cursor: pointer;
+  user-select: none;
+}
+
+.crimson-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.crimson-disclosure-summary::before {
+  content: "";
+  inline-size: 0.9rem;
+  block-size: 0.9rem;
+  flex-shrink: 0;
+  background-color: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat center / contain;
+  rotate: -90deg;
+}
+
+.crimson-disclosure[open] > .crimson-disclosure-summary::before {
+  rotate: 0deg;
+}
+
+.crimson-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+.crimson-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .crimson-disclosure-summary::before {
+    transition: rotate 200ms var(--ease-out-expo);
+  }
+
+  .crimson-disclosure::details-content {
+    transition: block-size 280ms var(--ease-out-expo), content-visibility 280ms allow-discrete, display 280ms allow-discrete;
+    transition-behavior: allow-discrete;
+  }
+}
+
+/* Native Popover settings sheet */
+.crimson-popover {
+  inset: calc(4.75rem + env(safe-area-inset-top, 0px)) 1rem auto auto;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  max-width: min(21rem, calc(100vw - 2rem));
+  width: 100%;
+  overflow: visible;
+}
+
+.crimson-popover::backdrop {
+  background: rgba(8, 2, 4, 0.35);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .crimson-popover:popover-open {
+    animation: popover-in 180ms var(--ease-out-expo) both;
+  }
+}
+
+@keyframes popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
 }
 
 body.widget-popout-mode {
@@ -271,7 +416,9 @@ body.widget-popout-mode {
 @media (prefers-reduced-motion: reduce) {
   .radar-ping,
   .float-slow,
-  .maroon-skeleton {
+  .maroon-skeleton,
+  .crimson-top-bar {
     animation: none !important;
+    transition: none !important;
   }
 }

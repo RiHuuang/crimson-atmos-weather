@@ -170,8 +170,8 @@ export const LiveRadarWidget: React.FC<LiveRadarWidgetProps> = ({
     <InteractiveWidgetCard
       motionFeel={motionFeel}
       spanClass={spanClass}
-      title={data.westJava.inWestJava ? 'West Java Doppler Radar & City Pins' : 'Live Doppler Precipitation Radar'}
-      badge={frames.length > 0 ? `${timeLabel} local` : 'RainViewer'}
+      title="Rain Radar"
+      badge={frames.length > 0 ? `${timeLabel}` : 'Live Map'}
       layoutId="widget-radar"
       onExpand={onExpand}
       testId="radar-widget"

@@ -1,7 +1,7 @@
 {
-  "name": "Crimson Atmos — 15-Source Precision Weather",
+  "name": "Crimson Atmos — Rain & Weather Forecast",
   "short_name": "Crimson Atmos",
-  "description": "High-accuracy 1-week weather dashboard & maroon widgets fusing 15 open-source meteorological models.",
+  "description": "Simple, accurate hourly rain probability and 7-day weather forecast.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
