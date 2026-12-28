@@ -23,6 +23,10 @@ import {
   getSavedPreciseLocation,
   searchCitiesClient,
 } from './lib/weatherService';
+import {
+  getLocalVerificationStats,
+  type LocalVerificationStats,
+} from './lib/groundTruthKalman';
 import { MobileDownloadModal } from './components/widgets/MobileDownloadModal';
 import type {
   CostLossProfile,
@@ -164,9 +168,18 @@ export default function App() {
   const [selectedEpochMs, setSelectedEpochMs] = useState<number>(0);
   const [expandedWidget, setExpandedWidget] = useState<ExpandedWidgetId>(null);
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [localStats, setLocalStats] = useState<LocalVerificationStats>(() =>
+    getLocalVerificationStats(selectedCity.latitude, selectedCity.longitude)
+  );
   const [installPromptEvent, setInstallPromptEvent] = useState<
     (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }> }) | null
   >(null);
+
+  useEffect(() => {
+    const lat = weather?.location.latitude ?? selectedCity.latitude;
+    const lon = weather?.location.longitude ?? selectedCity.longitude;
+    setLocalStats(getLocalVerificationStats(lat, lon));
+  }, [weather?.location.latitude, weather?.location.longitude, selectedCity.latitude, selectedCity.longitude]);
 
   useEffect(() => {
     const onBeforeInstall = (e: Event) => {
@@ -406,13 +419,13 @@ export default function App() {
 
   return (
     <div className="bg-grain relative min-h-screen pb-14">
-      <div className="relative z-10 mx-auto flex max-w-[1380px] flex-col gap-5 px-4 pt-4 sm:px-6 lg:px-8">
+      <div className="relative z-10 mx-auto flex max-w-[1380px] flex-col gap-5 px-4 pt-[max(1rem,env(safe-area-inset-top,0px))] sm:px-6 lg:px-8">
         {/* Top Floating Maroon-Glass Command Bar */}
         <motion.header
           initial={{ opacity: 0, y: -14 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.45, ease: EASE_OUT_EXPO }}
-          className="maroon-glass sticky top-3 z-40 flex flex-col gap-3 rounded-[26px] p-3 lg:flex-row lg:items-center lg:justify-between"
+          className="maroon-glass sticky top-[calc(env(safe-area-inset-top,0px)+0.5rem)] z-40 flex flex-col gap-3 rounded-[26px] p-3 lg:flex-row lg:items-center lg:justify-between"
         >
           {/* Brand + Search */}
           <div className="flex flex-1 flex-wrap items-center gap-3">
@@ -707,6 +720,7 @@ export default function App() {
                     data={weather}
                     tempUnit={tempUnit}
                     motionFeel={motionFeel}
+                    localStats={localStats}
                     onExpand={() => setExpandedWidget('hero')}
                     onJumpToAlertHour={handleJumpToAlertHour}
                   />
@@ -721,6 +735,8 @@ export default function App() {
                     tempUnit={tempUnit}
                     motionFeel={motionFeel}
                     costLossProfile={costLossProfile}
+                    localStats={localStats}
+                    onGroundTruthChange={setLocalStats}
                     onExpand={() => setExpandedWidget('rainClock')}
                   />
                 )}
@@ -825,7 +841,7 @@ export default function App() {
         <footer className="mt-2 flex flex-col gap-1 border-t border-[var(--border-subtle)] pt-4 text-[10px] text-[var(--text-muted)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span>
-              v2.4 Engine: Romps (2017) LCL · CSGD EMOS · 3-State Cost–Loss · 700–850 hPa Steering + Optical-Flow Doppler · Official BMKG (32 adm4 + CAP 1.2) + 206-EPS + 11 Global NWP + MET Norway + METAR.
+              v2.6 Engine: Warm-Rain CSGD Calibration · Multi-Tile Universal-Blue Doppler · Romps (2017) LCL · 3-State Cost–Loss · Official BMKG (33 adm4 + CAP 1.2) + 206-EPS + 11 Global NWP + MET Norway + METAR.
             </span>
             <span className="font-mono-num">
               {weather ? `Updated ${new Date(weather.fetchedAt).toLocaleTimeString()}` : ''}
@@ -868,7 +884,13 @@ export default function App() {
               </button>
 
               {expandedWidget === 'hero' && (
-                <HeroWeatherWidget data={weather} tempUnit={tempUnit} motionFeel={motionFeel} spanClass="" />
+                <HeroWeatherWidget
+                  data={weather}
+                  tempUnit={tempUnit}
+                  motionFeel={motionFeel}
+                  localStats={localStats}
+                  spanClass=""
+                />
               )}
               {expandedWidget === 'rainClock' && (
                 <PinpointRainClockWidget
@@ -879,6 +901,8 @@ export default function App() {
                   tempUnit={tempUnit}
                   motionFeel={motionFeel}
                   costLossProfile={costLossProfile}
+                  localStats={localStats}
+                  onGroundTruthChange={setLocalStats}
                   spanClass=""
                 />
               )}

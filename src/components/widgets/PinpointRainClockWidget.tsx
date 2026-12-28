@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   AlertTriangle,
@@ -14,11 +14,13 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { CostLossProfile, FusedWeatherResponse, HourlyConsensusPoint } from '../../types/weather';
-import { COST_LOSS_PRESETS, evaluateSelectiveVerdict } from '../../../server/atmosphericPhysics';
+import { COST_LOSS_PRESETS } from '../../../server/atmosphericPhysics';
 import {
+  applyLocalGroundTruthToHour,
   getLocalVerificationStats,
   recordGroundTruthReport,
   type GroundTruthCategory,
+  type LocalVerificationStats,
 } from '../../lib/groundTruthKalman';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
 import { RainDistributionCharts } from './RainDistributionCharts';
@@ -33,6 +35,8 @@ interface PinpointRainClockWidgetProps {
   tempUnit: 'C' | 'F';
   motionFeel: MotionFeelId;
   costLossProfile?: CostLossProfile;
+  localStats?: LocalVerificationStats;
+  onGroundTruthChange?: (stats: LocalVerificationStats) => void;
   spanClass?: string;
   onExpand?: () => void;
 }
@@ -45,6 +49,8 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
   tempUnit,
   motionFeel,
   costLossProfile = 'commute',
+  localStats: externalLocalStats,
+  onGroundTruthChange,
   spanClass = 'md:col-span-2 lg:col-span-2',
   onExpand,
 }) => {
@@ -62,47 +68,39 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
   }, [dayHours, selectedEpochMs]);
 
   const activeDay = data.daily.find((d) => d.date === selectedDate) ?? data.daily[0];
-  const verdict = activeHour?.rainVerdict ?? 'DRY';
-  const isWillRain = verdict === 'WILL_RAIN';
-  const isLikely = verdict === 'LIKELY_RAIN';
-  const isWatch = verdict === 'RAIN_WATCH';
-
   const quickEighteen = dayHours.find((h) => h.hourLabel === '18:00');
   const radar = data.radarNowcast;
   const backupObs = data.backupObservations;
   const [showDecoder, setShowDecoder] = useState(false);
-  const [localStats, setLocalStats] = useState(() =>
+  const [internalStats, setInternalStats] = useState(() =>
     getLocalVerificationStats(data.location.latitude, data.location.longitude)
   );
   const [justReported, setJustReported] = useState<GroundTruthCategory | null>(null);
 
-  const isCurrentHourSelected = useMemo(() => {
-    const nowHourMs = Math.floor(Date.now() / 3600_000) * 3600_000;
-    return activeHour ? Math.abs(activeHour.epochMs - nowHourMs) <= 3600_000 : false;
-  }, [activeHour]);
+  useEffect(() => {
+    if (!externalLocalStats) {
+      setInternalStats(getLocalVerificationStats(data.location.latitude, data.location.longitude));
+    }
+  }, [data.location.latitude, data.location.longitude, externalLocalStats]);
 
-  const kalmanAdjustedProb = useMemo(() => {
-    if (!activeHour) return 0;
-    const rawP = activeHour.consensusRainProb;
-    if (!isCurrentHourSelected || localStats.totalReports === 0) return rawP;
-    return Math.max(0, Math.min(99, rawP + localStats.biasOffsetPct));
-  }, [activeHour, isCurrentHourSelected, localStats]);
+  const localStats = externalLocalStats ?? internalStats;
 
-  const selectiveDecision = useMemo(() => {
+  const effective = useMemo(() => {
     if (!activeHour) return null;
-    const hasLiveConfirm =
-      activeHour.rainVerdict === 'WILL_RAIN' &&
-      activeHour.judgementGates.some(
-        (g) => (g.id === 'radar' || g.id === 'metar' || g.id === 'bmkg_cap') && g.status === 'pass'
-      );
-    return evaluateSelectiveVerdict(
-      kalmanAdjustedProb,
-      activeHour.vicinityRainProb,
-      activeHour.rainVerdict,
+    return applyLocalGroundTruthToHour({
+      hour: activeHour,
+      stats: localStats,
       costLossProfile,
-      hasLiveConfirm
-    );
-  }, [activeHour, kalmanAdjustedProb, costLossProfile]);
+      radarCoverageActive: radar.coverageActive,
+    });
+  }, [activeHour, localStats, costLossProfile, radar.coverageActive]);
+
+  const badgeTone = effective?.badgeTone ?? 'confirmed_dry';
+  const isWillRain = badgeTone === 'will_rain';
+  const isLikely = badgeTone === 'likely';
+  const isWatch = badgeTone === 'watch';
+  const isUncertainDry = badgeTone === 'uncertain_dry';
+  const selectiveDecision = effective?.selectiveDecision ?? null;
 
   const handleGroundTruthTap = (cat: GroundTruthCategory) => {
     if (!activeHour) return;
@@ -115,7 +113,8 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
       issuedVerdict: activeHour.rainVerdict,
       observed: cat,
     });
-    setLocalStats(updated);
+    setInternalStats(updated);
+    onGroundTruthChange?.(updated);
     setJustReported(cat);
     setTimeout(() => setJustReported(null), 2600);
   };
@@ -133,7 +132,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
       <div className="flex flex-col gap-3">
         {/* Selected Hour Verdict & 7-Gate Judgement Scorecard */}
         <AnimatePresence mode="wait">
-          {activeHour && (
+          {activeHour && effective && (
             <motion.div
               key={activeHour.epochMs}
               initial={{ opacity: 0, y: 8 }}
@@ -147,7 +146,9 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                     ? 'border-[#FF7A99]/45 bg-gradient-to-r from-[#3A0C20]/85 to-[#220B17]/80'
                     : isWatch
                       ? 'border-[#FBBF24]/35 bg-gradient-to-r from-[#2D1F08]/75 to-[#220B17]/75'
-                      : 'border-[var(--border-subtle)] bg-[#1A050C]/70'
+                      : isUncertainDry
+                        ? 'border-[#F3A68E]/35 bg-gradient-to-r from-[#2A1614]/75 to-[#1E0810]/75'
+                        : 'border-[var(--border-subtle)] bg-[#1A050C]/70'
               }`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -166,7 +167,9 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                           ? 'bg-[#FF7A99]/22 text-[#FF9DB5]'
                           : isWatch
                             ? 'bg-[#FBBF24]/20 text-[var(--watch-amber)]'
-                            : 'bg-[#5EF2B6]/15 text-[var(--ok-mint)]'
+                            : isUncertainDry
+                              ? 'bg-[#FBBF24]/15 text-[#FDE68A]'
+                              : 'bg-[#5EF2B6]/15 text-[var(--ok-mint)]'
                     }`}
                   >
                     {isWillRain ? (
@@ -175,16 +178,12 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                       <CloudDrizzle className="h-3 w-3" />
                     ) : isWatch ? (
                       <Eye className="h-3 w-3" />
+                    ) : isUncertainDry ? (
+                      <AlertTriangle className="h-3 w-3" />
                     ) : (
                       <ShieldCheck className="h-3 w-3" />
                     )}
-                    {isWillRain
-                      ? 'WILL RAIN'
-                      : isLikely
-                        ? 'LIKELY RAIN'
-                        : isWatch
-                          ? 'RAIN WATCH'
-                          : 'CONFIRMED DRY'}
+                    {effective.badgeLabel}
                   </motion.span>
                 </div>
 
@@ -192,8 +191,8 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                   <span className="font-mono-num font-semibold text-[var(--accent-warm)]">
                     {formatTemp(activeHour.tempC, tempUnit, 0)}
                   </span>
-                  <span className="rounded-full bg-[#7CE8FF]/15 px-2 py-0.5 font-mono-num font-bold text-[var(--rain-ice)]" title="Probability rain hits your exact street (with local Kalman bias when applicable)">
-                    Exact {kalmanAdjustedProb}%
+                  <span className="rounded-full bg-[#7CE8FF]/15 px-2 py-0.5 font-mono-num font-bold text-[var(--rain-ice)]" title="Probability rain hits your exact street (with local Kalman bias & live check-ins)">
+                    Exact {effective.adjustedProbPct}%
                   </span>
                   {activeHour.vicinityRainProb >= 30 && (
                     <span className="rounded-full border border-[#FF7A99]/35 bg-[#FF7A99]/10 px-2 py-0.5 font-mono-num text-[10px] font-semibold text-[#FFB4C6]" title="Storm risk within ±11 km surrounding your pin">
@@ -208,7 +207,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
 
               {/* Plain-English Meteorological Judgement */}
               <p className="mt-1.5 text-[11px] leading-snug text-[var(--text-primary)]/90">
-                {activeHour.judgementReason}
+                {effective.effectiveReason}
               </p>
 
               {/* Chow 3-State Selective Classification & Cost–Loss Guidance */}
@@ -436,8 +435,14 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
             </div>
 
             {dayHours.map((h) => {
+              const barEff = applyLocalGroundTruthToHour({
+                hour: h,
+                stats: localStats,
+                costLossProfile,
+                radarCoverageActive: radar.coverageActive,
+              });
               const isSelected = h.epochMs === activeHour?.epochMs;
-              const barHeight = Math.max(6, Math.round((h.consensusRainProb / 100) * 74));
+              const barHeight = Math.max(6, Math.round((barEff.adjustedProbPct / 100) * 74));
               const isEighteen = h.hourLabel === '18:00';
               return (
                 <button
@@ -445,7 +450,7 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                   type="button"
                   onClick={() => onSelectHour(h)}
                   className="group/bar relative flex flex-1 flex-col items-center justify-end gap-1 cursor-pointer focus:outline-none"
-                  aria-label={`${h.windowLabel} ${h.consensusRainProb}% rain probability`}
+                  aria-label={`${h.windowLabel} ${barEff.adjustedProbPct}% rain probability (${barEff.badgeLabel})`}
                 >
                   {isSelected && (
                     <motion.span
@@ -460,15 +465,15 @@ export const PinpointRainClockWidget: React.FC<PinpointRainClockWidgetProps> = (
                     transition={{ duration: 0.42, ease: EASE_OUT_EXPO }}
                     style={{ height: `${barHeight}px`, transformOrigin: 'bottom' }}
                     className={`w-full rounded-t-md transition-all duration-200 ${
-                      h.rainVerdict === 'WILL_RAIN'
+                      barEff.effectiveVerdict === 'WILL_RAIN'
                         ? isSelected
                           ? 'bg-gradient-to-t from-[#0EA5E9] to-[#7CE8FF] shadow-[0_0_16px_rgba(124,232,255,0.45)]'
                           : 'bg-gradient-to-t from-[#0E4A66] to-[#7CE8FF]/85 group-hover/bar:to-[#7CE8FF]'
-                        : h.rainVerdict === 'LIKELY_RAIN'
+                        : barEff.effectiveVerdict === 'LIKELY_RAIN'
                           ? isSelected
                             ? 'bg-gradient-to-t from-[#BE123C] to-[#FF7A99] shadow-[0_0_15px_rgba(255,122,153,0.45)]'
                             : 'bg-gradient-to-t from-[#881337] to-[#FF7A99]/80'
-                          : h.rainVerdict === 'RAIN_WATCH'
+                          : barEff.effectiveVerdict === 'RAIN_WATCH'
                             ? isSelected
                               ? 'bg-gradient-to-t from-[#B45309] to-[#FBBF24] shadow-[0_0_14px_rgba(251,191,36,0.35)]'
                               : 'bg-gradient-to-t from-[#6B3711] to-[#FBBF24]/75'

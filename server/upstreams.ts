@@ -288,6 +288,7 @@ export interface BmkgWeatherEntry {
   local_datetime?: string;
   t?: number;
   tcc?: number;
+  tp?: number | null;
   hu?: number;
   ws?: number;
   wd_deg?: number;
@@ -391,9 +392,11 @@ async function fetchPreviousRunsCached(lat: number, lon: number) {
 async function fetchBmkgWestJava(lat: number, lon: number): Promise<BmkgStationMatch | null> {
   const nearest = findNearestBmkgStation(lat, lon);
   if (!nearest) return null;
-  const url = `https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=${nearest.station.adm4}`;
+  // www.bmkg.go.id/publik/cuaca/<adm4> returns HTTP 200 with Access-Control-Allow-Origin: *
+  // (legacy api.bmkg.go.id/publik/prakiraan-cuaca 301-redirects without ACAO, breaking browser/WebView CORS)
+  const directUrl = `https://www.bmkg.go.id/publik/cuaca/${nearest.station.adm4}`;
   try {
-    const payload = await fetchJsonWithTimeout<BmkgPayload>(url, 7500);
+    const payload = await fetchJsonWithTimeout<BmkgPayload>(directUrl, 7500);
     if (!payload?.data?.[0]?.cuaca?.length) return null;
     return {
       station: nearest.station,
@@ -401,7 +404,20 @@ async function fetchBmkgWestJava(lat: number, lon: number): Promise<BmkgStationM
       payload,
     };
   } catch {
-    return null;
+    // Non-browser fallback to legacy endpoint
+    if (typeof window !== 'undefined') return null;
+    try {
+      const legacyUrl = `https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4=${nearest.station.adm4}`;
+      const payload = await fetchJsonWithTimeout<BmkgPayload>(legacyUrl, 6000);
+      if (!payload?.data?.[0]?.cuaca?.length) return null;
+      return {
+        station: nearest.station,
+        distanceKm: nearest.distanceKm,
+        payload,
+      };
+    } catch {
+      return null;
+    }
   }
 }
 

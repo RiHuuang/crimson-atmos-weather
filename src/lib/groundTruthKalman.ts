@@ -1,3 +1,9 @@
+import type { CostLossProfile, HourlyConsensusPoint, RainVerdict } from '../types/weather.js';
+import {
+  evaluateSelectiveVerdict,
+  type SelectiveDecision,
+} from '../../server/atmosphericPhysics.js';
+
 export type GroundTruthCategory = 'dry' | 'drizzle' | 'rain' | 'heavy';
 
 export interface GroundTruthReport {
@@ -28,6 +34,18 @@ export interface LocalVerificationStats {
   correctDryCount: number;
   biasOffsetPct: number;
   recentReport: GroundTruthReport | null;
+}
+
+export interface EffectiveHourJudgement {
+  adjustedProbPct: number;
+  kalmanDeltaPct: number;
+  effectiveVerdict: RainVerdict;
+  badgeLabel: string;
+  badgeTone: 'will_rain' | 'likely' | 'watch' | 'uncertain_dry' | 'confirmed_dry';
+  effectiveReason: string;
+  selectiveDecision: SelectiveDecision;
+  liveCheckInActive: boolean;
+  recentCheckInAgeMin: number | null;
 }
 
 const REPORTS_KEY = 'crimson-ground-truth-reports-v1';
@@ -65,6 +83,147 @@ export function stepKalmanBias(
     variance: Number(nextVar.toFixed(4)),
     reportCount: prev.reportCount + 1,
     updatedAtMs: nowMs,
+  };
+}
+
+/**
+ * Fuse an hourly consensus point with local Kalman bias (decaying across +0h..+2h),
+ * active mPING ground-truth check-ins (<=45 min), and Chow 3-state abstention so the
+ * top badge, Exact %, explanation text, and 3-state box NEVER contradict each other.
+ */
+export function applyLocalGroundTruthToHour(params: {
+  hour: Pick<
+    HourlyConsensusPoint,
+    | 'epochMs'
+    | 'consensusRainProb'
+    | 'vicinityRainProb'
+    | 'rainVerdict'
+    | 'judgementReason'
+    | 'judgementGates'
+    | 'csgd'
+    | 'dewSpreadC'
+    | 'cloudCover'
+    | 'cloudLowMidPct'
+    | 'kinematics'
+  >;
+  stats: LocalVerificationStats;
+  costLossProfile: CostLossProfile;
+  radarCoverageActive: boolean;
+  nowMs?: number;
+}): EffectiveHourJudgement {
+  const { hour, stats, costLossProfile, radarCoverageActive } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const nowHourMs = Math.floor(nowMs / 3600_000) * 3600_000;
+  const hourDiff = Math.round((hour.epochMs - nowHourMs) / 3600_000);
+  const isCurrentHour = hourDiff === 0;
+
+  // Apply smooth decaying Kalman correction over +0h (100%), +1h (65%), +2h (35%)
+  const kalmanWeight = hourDiff === 0 ? 1 : hourDiff === 1 ? 0.65 : hourDiff === 2 ? 0.35 : 0;
+  const kalmanDeltaPct =
+    stats.totalReports > 0 && kalmanWeight > 0
+      ? Math.round(stats.biasOffsetPct * kalmanWeight)
+      : 0;
+
+  let adjustedProbPct = Math.max(0, Math.min(99, hour.consensusRainProb + kalmanDeltaPct));
+  let effectiveVerdict: RainVerdict = hour.rainVerdict;
+  let effectiveReason = hour.judgementReason;
+  let liveCheckInActive = false;
+  let recentCheckInAgeMin: number | null = null;
+
+  if (kalmanDeltaPct !== 0) {
+    if (effectiveVerdict === 'DRY' && adjustedProbPct >= 30) {
+      effectiveVerdict = adjustedProbPct >= 55 ? 'LIKELY_RAIN' : 'RAIN_WATCH';
+      effectiveReason = `Local Kalman calibration (${kalmanDeltaPct > 0 ? '+' : ''}${kalmanDeltaPct}% from ${stats.totalReports} reports) lifts this hour to ${adjustedProbPct}% (${hour.consensusRainProb}% raw models).`;
+    } else if (/^Low rain risk \(\d+%\)/.test(effectiveReason)) {
+      effectiveReason = `Calibrated rain risk ${adjustedProbPct}% (${hour.consensusRainProb}% raw models, ${kalmanDeltaPct > 0 ? '+' : ''}${kalmanDeltaPct}% local Kalman bias).`;
+    }
+  }
+
+  // Fresh mPING ground-truth report within 45 min overrides current hour immediately
+  if (isCurrentHour && stats.recentReport) {
+    const rep = stats.recentReport;
+    recentCheckInAgeMin = Math.max(0, Math.round((nowMs - rep.timestampMs) / 60_000));
+    const ageText = recentCheckInAgeMin === 0 ? 'just now' : `${recentCheckInAgeMin}m ago`;
+
+    if (rep.observed === 'rain' || rep.observed === 'heavy') {
+      liveCheckInActive = true;
+      effectiveVerdict = 'WILL_RAIN';
+      adjustedProbPct = Math.max(adjustedProbPct, rep.observed === 'heavy' ? 95 : 90);
+      effectiveReason = `Live ground-truth check-in (${ageText}) confirms ${rep.observed === 'heavy' ? 'heavy rain' : 'active rain'} at your location — overriding model dry bias.`;
+    } else if (rep.observed === 'drizzle') {
+      liveCheckInActive = true;
+      effectiveVerdict = adjustedProbPct >= 55 ? 'LIKELY_RAIN' : 'RAIN_WATCH';
+      adjustedProbPct = Math.max(adjustedProbPct, 52);
+      effectiveReason = `Live ground-truth check-in (${ageText}) reports drizzle at your location — local Kalman calibration updated.`;
+    }
+  }
+
+  const saturatedLowCloud =
+    hour.kinematics.cloudBaseLclM <= 600 &&
+    hour.dewSpreadC <= 2.5 &&
+    (hour.kinematics.rh700Pct == null || hour.kinematics.rh700Pct >= 65) &&
+    (hour.cloudCover >= 75 || hour.cloudLowMidPct >= 55);
+
+  const hasLiveConfirm =
+    (liveCheckInActive && effectiveVerdict === 'WILL_RAIN') ||
+    (hour.rainVerdict === 'WILL_RAIN' &&
+      hour.judgementGates.some(
+        (g) => (g.id === 'radar' || g.id === 'metar' || g.id === 'bmkg_cap') && g.status === 'pass'
+      ));
+
+  const selectiveDecision = evaluateSelectiveVerdict(
+    adjustedProbPct,
+    hour.vicinityRainProb,
+    effectiveVerdict,
+    costLossProfile,
+    hasLiveConfirm,
+    {
+      csgdDrizzlePct: hour.csgd.drizzleOnsetProbPct,
+      csgdRainPct: hour.csgd.measurableRainProbPct,
+      radarCoverageActive: isCurrentHour ? radarCoverageActive : undefined,
+      saturatedLowCloud,
+    }
+  );
+
+  let badgeLabel: string;
+  let badgeTone: EffectiveHourJudgement['badgeTone'];
+
+  if (liveCheckInActive && effectiveVerdict === 'WILL_RAIN') {
+    badgeLabel = stats.recentReport?.observed === 'heavy' ? 'HEAVY RAIN NOW' : 'RAINING NOW';
+    badgeTone = 'will_rain';
+  } else if (liveCheckInActive && stats.recentReport?.observed === 'drizzle') {
+    badgeLabel = 'DRIZZLE NOW';
+    badgeTone = 'watch';
+  } else if (effectiveVerdict === 'WILL_RAIN') {
+    badgeLabel = 'WILL RAIN';
+    badgeTone = 'will_rain';
+  } else if (effectiveVerdict === 'LIKELY_RAIN') {
+    badgeLabel = 'LIKELY RAIN';
+    badgeTone = 'likely';
+  } else if (effectiveVerdict === 'RAIN_WATCH') {
+    badgeLabel = 'RAIN WATCH';
+    badgeTone = 'watch';
+  } else if (selectiveDecision.state === 'DEFINITE_DRY') {
+    badgeLabel = 'CONFIRMED DRY';
+    badgeTone = 'confirmed_dry';
+  } else if (hour.csgd.drizzleOnsetProbPct >= 30) {
+    badgeLabel = 'DRIZZLE RISK';
+    badgeTone = 'uncertain_dry';
+  } else {
+    badgeLabel = 'LOW RISK · UNCERTAIN';
+    badgeTone = 'uncertain_dry';
+  }
+
+  return {
+    adjustedProbPct,
+    kalmanDeltaPct,
+    effectiveVerdict,
+    badgeLabel,
+    badgeTone,
+    effectiveReason,
+    selectiveDecision,
+    liveCheckInActive,
+    recentCheckInAgeMin,
   };
 }
 

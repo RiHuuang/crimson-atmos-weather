@@ -65,8 +65,16 @@ export const StandaloneWidgetCard: React.FC<{
         />
 
         <div className="flex items-center justify-between text-[10px] font-semibold">
-          <span className={isWillRain ? 'text-[var(--rain-ice)]' : isLikely ? 'text-[#FF9DB5]' : 'text-[var(--ok-mint)]'}>
-            {isWillRain ? `${alert.targetHourLabel} LOCK` : isLikely ? `${alert.targetHourLabel} LIKELY` : 'DRY LOCK'}
+          <span className={isWillRain ? 'text-[var(--rain-ice)]' : isLikely ? 'text-[#FF9DB5]' : alert.verdict === 'RAIN_WATCH' ? 'text-[var(--watch-amber)]' : 'text-[var(--ok-mint)]'}>
+            {isWillRain
+              ? `${alert.targetHourLabel} LOCK`
+              : isLikely
+                ? `${alert.targetHourLabel} LIKELY`
+                : alert.verdict === 'RAIN_WATCH'
+                  ? `${alert.targetHourLabel} WATCH`
+                  : alert.headline.includes('CONFIRMED')
+                    ? 'DRY LOCK'
+                    : 'LOW RISK'}
           </span>
           <span className="font-mono-num text-[var(--text-secondary)]">
             {data.backtest.overallAccuracyPct.toFixed(0)}% acc

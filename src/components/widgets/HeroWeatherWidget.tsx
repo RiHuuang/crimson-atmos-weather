@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { AlertTriangle, CloudDrizzle, CloudRain, RadioTower, ShieldCheck, Sparkles, SunMedium, MapPin, Eye } from 'lucide-react';
 import type { FusedWeatherResponse } from '../../types/weather';
+import type { LocalVerificationStats } from '../../lib/groundTruthKalman';
 import { AnimatedNumber } from '../motion/AnimatedNumber';
 import { AtmosphericCanvas } from '../motion/AtmosphericCanvas';
 import { InteractiveWidgetCard } from '../motion/InteractiveWidgetCard';
@@ -13,6 +14,7 @@ interface HeroWeatherWidgetProps {
   data: FusedWeatherResponse;
   tempUnit: 'C' | 'F';
   motionFeel: MotionFeelId;
+  localStats?: LocalVerificationStats;
   spanClass?: string;
   onExpand?: () => void;
   onJumpToAlertHour?: () => void;
@@ -22,6 +24,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
   data,
   tempUnit,
   motionFeel,
+  localStats,
   spanClass = 'md:col-span-2 lg:col-span-2',
   onExpand,
   onJumpToAlertHour,
@@ -37,13 +40,51 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
   }, [data.location.utcOffsetSeconds]);
 
   const convert = (c: number) => (tempUnit === 'F' ? (c * 9) / 5 + 32 : c);
-  const wmo = describeWmoCode(data.current.weatherCode);
+  const recentReport = localStats?.recentReport ?? null;
+  const recentAgeMin = recentReport
+    ? Math.max(0, Math.round((Date.now() - recentReport.timestampMs) / 60_000))
+    : null;
+  const userReportedWet =
+    recentReport != null &&
+    (recentReport.observed === 'rain' ||
+      recentReport.observed === 'heavy' ||
+      recentReport.observed === 'drizzle');
+
+  const effectiveWeatherCode =
+    recentReport?.observed === 'heavy'
+      ? 65
+      : recentReport?.observed === 'rain'
+        ? 61
+        : recentReport?.observed === 'drizzle'
+          ? 51
+          : data.current.weatherCode;
+
+  const wmo = describeWmoCode(effectiveWeatherCode);
   const today = data.daily[0];
   const alert = data.nextRainAlert;
 
-  const isWillRain = alert.verdict === 'WILL_RAIN';
-  const isLikely = alert.verdict === 'LIKELY_RAIN';
-  const isWatch = alert.verdict === 'RAIN_WATCH';
+  const isWillRain = alert.verdict === 'WILL_RAIN' || recentReport?.observed === 'rain' || recentReport?.observed === 'heavy';
+  const isLikely = !isWillRain && alert.verdict === 'LIKELY_RAIN';
+  const isWatch = !isWillRain && !isLikely && (alert.verdict === 'RAIN_WATCH' || recentReport?.observed === 'drizzle');
+
+  const alertHeadline =
+    recentReport?.observed === 'heavy'
+      ? 'HEAVY RAIN NOW (YOUR CHECK-IN)'
+      : recentReport?.observed === 'rain'
+        ? 'RAINING NOW (YOUR CHECK-IN)'
+        : recentReport?.observed === 'drizzle' && alert.verdict === 'DRY'
+          ? 'DRIZZLE NOW (YOUR CHECK-IN)'
+          : alert.headline;
+
+  const alertSubline =
+    userReportedWet && recentAgeMin != null
+      ? `Ground-truth report ${recentAgeMin === 0 ? 'just now' : `${recentAgeMin}m ago`} · Next forecast window: ${alert.headline}`
+      : alert.subline;
+
+  const trustBadgeMetric =
+    data.backtest.rainCallsMade > 0
+      ? `${data.backtest.strictHourPrecisionPct.toFixed(0)}% lock prec.`
+      : `${data.backtest.overallAccuracyPct.toFixed(0)}% strict acc.`;
 
   return (
     <InteractiveWidgetCard
@@ -55,7 +96,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
       testId="hero-weather-widget"
       className="min-h-[300px] p-0"
     >
-      <AtmosphericCanvas weatherCode={data.current.weatherCode} isDay={data.current.isDay} />
+      <AtmosphericCanvas weatherCode={effectiveWeatherCode} isDay={data.current.isDay} />
 
       <div className="relative z-10 flex h-full flex-col justify-between p-6">
         {/* Header Row */}
@@ -99,9 +140,15 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                 )}
               </div>
             )}
-            {(data.backupObservations?.activeLocalWarning || data.backupObservations?.metar) && (
+            {(data.backupObservations?.activeLocalWarning || data.backupObservations?.metar || userReportedWet) && (
               <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-                {data.backupObservations.activeLocalWarning && (
+                {userReportedWet && recentReport && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-[#7CE8FF]/55 bg-[#0C2634]/80 px-2.5 py-0.5 text-[10px] font-semibold text-[var(--rain-ice)]">
+                    <CloudRain className="h-3 w-3 shrink-0" />
+                    Live Check-in: {recentReport.observed === 'heavy' ? 'Heavy Rain' : recentReport.observed === 'rain' ? 'Raining' : 'Drizzle'} ({recentAgeMin === 0 ? 'just now' : `${recentAgeMin}m ago`})
+                  </span>
+                )}
+                {data.backupObservations?.activeLocalWarning && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
                       data.backupObservations.activeLocalWarning.matchLevel === 'inside_polygon'
@@ -114,7 +161,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                     BMKG Live Warning: {data.backupObservations.activeLocalWarning.headline}
                   </span>
                 )}
-                {data.backupObservations.metar && (
+                {data.backupObservations?.metar && (
                   <span
                     className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-num text-[9.5px] font-medium ${
                       data.backupObservations.metar.status === 'raining_now'
@@ -145,7 +192,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
             </span>
             <span className="h-1 w-1 rounded-full bg-[var(--accent-warm)]" />
             <span className="font-mono-num text-[11px] font-semibold text-[var(--ok-mint)]">
-              {data.backtest.strictHourPrecisionPct.toFixed(0)}% lock prec.
+              {trustBadgeMetric}
             </span>
           </motion.div>
         </div>
@@ -183,7 +230,7 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
             whileHover={{ scale: 1.06, rotate: 4 }}
             transition={{ duration: 0.25, ease: EASE_OUT_EXPO }}
           >
-            <WeatherGlyph code={data.current.weatherCode} size={56} />
+            <WeatherGlyph code={effectiveWeatherCode} size={56} />
           </motion.div>
         </div>
 
@@ -232,14 +279,14 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                           : 'text-[var(--ok-mint)]'
                   }`}
                 >
-                  {alert.headline}
+                  {alertHeadline}
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1 rounded-full bg-white/10 px-2 py-0.5 text-[10px] font-semibold text-[var(--text-primary)]">
                   <Sparkles className="h-2.5 w-2.5" />
                   {data.backtest.ensembleMemberCount > 0 ? `${data.backtest.ensembleMemberCount}-EPS` : 'Multi-Model'}
                 </span>
               </div>
-              <p className="truncate text-xs text-[var(--text-secondary)]">{alert.subline}</p>
+              <p className="truncate text-xs text-[var(--text-secondary)]">{alertSubline}</p>
             </div>
           </div>
 

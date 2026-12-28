@@ -511,7 +511,7 @@ export function calibrateFromPreviousRuns(
 
   const candidateThresholds = [0.72, 0.75, 0.78, 0.82, 0.85];
   let bestTau = 0.74;
-  let bestScore = -1;
+  let bestScore = -Infinity;
   let bestMetrics = {
     acc: 90.0,
     strictPrec: 92.0,
@@ -578,22 +578,28 @@ export function calibrateFromPreviousRuns(
 
       const calls = hits + falseAlarms;
       const nTotal = evalRows.length;
+      const hasWetEvents = hits + misses > 0;
       const acc = (100 * correct) / nTotal;
-      const prec = calls > 0 ? (100 * hits) / calls : 100;
-      const pod = hits + misses > 0 ? hits / (hits + misses) : 1;
+      const prec = calls > 0 ? (100 * hits) / calls : hasWetEvents ? 0 : 100;
+      const pod = hasWetEvents ? hits / (hits + misses) : 1;
       const far = calls > 0 ? falseAlarms / calls : 0;
       const csi = hits + misses + falseAlarms > 0 ? hits / (hits + misses + falseAlarms) : 1;
       const hr = ((hits + falseAlarms) * (hits + misses)) / Math.max(1, nTotal);
       const etsDenom = hits + misses + falseAlarms - hr;
       const ets = etsDenom > 0 ? (hits - hr) / etsDenom : 0;
-      const fb = hits + misses > 0 ? (hits + falseAlarms) / (hits + misses) : 1;
+      const fb = hasWetEvents ? (hits + falseAlarms) / (hits + misses) : 1;
 
       const pFrac = prec / 100;
       const f1 = pFrac + pod > 0 ? (2 * pFrac * pod) / (pFrac + pod) : 0;
 
-      // Prioritize >= 88% strict-hour precision and >= 85% overall accuracy
-      const meetsStrict = prec >= 88 && acc >= 82;
-      const score = (meetsStrict ? 12 : 0) + (prec >= 82 ? 4 : 0) + pFrac * 2.5 + f1 * 1.5;
+      // Prioritize >= 88% strict-hour precision and >= 82% overall accuracy — NEVER reward 0 calls when rain occurred!
+      const meetsStrict = (calls > 0 || !hasWetEvents) && prec >= 88 && acc >= 82;
+      const score =
+        (calls === 0 && hasWetEvents ? -5 : 0) +
+        (meetsStrict ? 12 : 0) +
+        (calls > 0 && prec >= 82 ? 4 : 0) +
+        pFrac * 2.5 +
+        f1 * 1.5;
 
       if (score > bestScore) {
         bestScore = score;
@@ -735,6 +741,7 @@ function buildBmkgMap(payload: BmkgPayload | null | undefined): {
 } {
   const map = new Map<number, BmkgHourlyEntry>();
   let firstEntry: BmkgHourlyEntry | null = null;
+  let firstEpochHour: number | null = null;
   const days = payload?.data?.[0]?.cuaca;
   if (!days?.length) return { map, firstEntry };
 
@@ -763,6 +770,15 @@ function buildBmkgMap(payload: BmkgPayload | null | undefined): {
         precipMm = 0.7;
       }
 
+      // If BMKG provides numeric total precipitation `tp` (mm / 3h), fold it in even under cloudy codes
+      if (typeof entry.tp === 'number' && Number.isFinite(entry.tp) && entry.tp > 0) {
+        const hourlyTp = entry.tp / 3;
+        if (hourlyTp >= 0.12) {
+          precipMm = Math.max(precipMm, Number(hourlyTp.toFixed(2)));
+          rainSignal = Math.max(rainSignal, computeModelRainSignal(hourlyTp, code, null) ?? rainSignal);
+        }
+      }
+
       const mapped: BmkgHourlyEntry = {
         tempC: entry.t != null ? entry.t : null,
         humidity: entry.hu != null ? entry.hu : null,
@@ -775,10 +791,22 @@ function buildBmkgMap(payload: BmkgPayload | null | undefined): {
         descEn: entry.weather_desc_en ?? '',
       };
 
-      if (!firstEntry) firstEntry = mapped;
+      if (!firstEntry) {
+        firstEntry = mapped;
+        firstEpochHour = epochHour;
+      }
       // BMKG slots are 3-hourly; populate h, h+1, h+2
       for (let offset = 0; offset < 3; offset++) {
         map.set(epochHour + offset, mapped);
+      }
+    }
+  }
+
+  // Bridge earliest BMKG slot backward by up to 2h so current hour (e.g. 06:38 WIB when slot starts at 07:00 WIB) has BMKG coverage
+  if (firstEntry && firstEpochHour != null) {
+    for (const back of [1, 2]) {
+      if (!map.has(firstEpochHour - back)) {
+        map.set(firstEpochHour - back, firstEntry);
       }
     }
   }
@@ -1352,9 +1380,10 @@ export function fuseWeatherSources(
     }
 
     // 206-Member 6-Center Super-Ensemble (exact forward-hour accTimeStr = i+1!)
-    // Use 0.30 mm/h measurable-rain threshold (closer to WMO/NWS 0.254 mm) to cut trace-mist FAR,
-    // while CSGD separately reports >=0.05 mm drizzle onset.
+    // Track both measurable rain (>=0.30 mm/h) for strict WILL_RAIN lock AND drizzle onset (>=0.05 mm/h)
+    // so coarse 25km grids that smear localized tropical rain into 0.08–0.28 mm/h aren't misclassified as dry.
     let ensembleRainProb: number | null = null;
+    let ensembleDrizzleProb = 0;
     let precipP10Mm = 0;
     let precipP25Mm = 0;
     let precipP50Mm = 0;
@@ -1365,17 +1394,20 @@ export function fuseWeatherSources(
     if (ensembleMembers.length > 0 && ensIdx !== undefined) {
       const vals: number[] = [];
       let wetCount = 0;
+      let drizzleCount = 0;
       for (const mem of ensembleMembers) {
         const v = mem[ensIdx];
         if (v != null && Number.isFinite(v)) {
           vals.push(v);
           if (v >= 0.3) wetCount++;
+          if (v >= 0.05) drizzleCount++;
         }
       }
       if (vals.length >= 10) {
         vals.sort((a, b) => a - b);
         ensMemberVals = vals;
         ensembleRainProb = wetCount / vals.length;
+        ensembleDrizzleProb = drizzleCount / vals.length;
         precipP10Mm = Number(percentile(vals, 0.1).toFixed(2));
         precipP25Mm = Number(percentile(vals, 0.25).toFixed(2));
         precipP50Mm = Number(percentile(vals, 0.5).toFixed(2));
@@ -1400,6 +1432,25 @@ export function fuseWeatherSources(
       }
     }
 
+    let consensusMm = detPrecipWeightSum > 0 ? detPrecipSum / detPrecipWeightSum : 0;
+    if (metEntry?.precipMm != null) {
+      consensusMm = consensusMm * 0.85 + metEntry.precipMm * 0.15;
+    }
+    if (ensembleRainProb != null) {
+      // Anchor intensity toward ensemble median to dampen single-model convective outliers
+      consensusMm = consensusMm * 0.65 + precipP50Mm * 0.35;
+    }
+
+    // Fit preliminary CSGD from ensemble so smeared light-rain/drizzle signal informs probability fusion
+    const prelimCsgd = fitCsgdFromEnsemble(ensMemberVals, consensusMm);
+    let effEnsembleProb = ensembleRainProb;
+    if (ensembleRainProb != null && ensembleDrizzleProb >= 0.24) {
+      const csgdBlend =
+        0.72 * (prelimCsgd.measurableRainProbPct / 100) +
+        0.28 * (prelimCsgd.drizzleOnsetProbPct / 100);
+      effEnsembleProb = Math.max(ensembleRainProb, Math.min(0.65, csgdBlend));
+    }
+
     // Weighted fusion: calibrated deterministic (0.48), 206-EPS (0.36), independent agencies (0.16)
     let fusedProbSum = 0;
     let fusedWeightSum = 0;
@@ -1409,8 +1460,8 @@ export function fuseWeatherSources(
       fusedProbSum += detProb * 0.48;
       fusedWeightSum += 0.48;
     }
-    if (ensembleRainProb != null) {
-      fusedProbSum += ensembleRainProb * 0.36;
+    if (effEnsembleProb != null) {
+      fusedProbSum += effEnsembleProb * 0.36;
       fusedWeightSum += 0.36;
     }
 
@@ -1426,17 +1477,8 @@ export function fuseWeatherSources(
 
     let consensusProb = fusedWeightSum > 0 ? fusedProbSum / fusedWeightSum : 0;
 
-    let consensusMm = detPrecipWeightSum > 0 ? detPrecipSum / detPrecipWeightSum : 0;
-    if (metEntry?.precipMm != null) {
-      consensusMm = consensusMm * 0.85 + metEntry.precipMm * 0.15;
-    }
-    if (ensembleRainProb != null) {
-      // Anchor intensity toward ensemble median to dampen single-model convective outliers
-      consensusMm = consensusMm * 0.65 + precipP50Mm * 0.35;
-    }
-
     // Exact 4-bin 15-minute nowcast integration for [HH:00..HH:59] within 0..+3h
-    // Detect flat-smeared coarse NWP blocks (e.g. 0.48, 0.48, 0.48) where Open-Meteo has no local 15m radar
+    // Detect flat-smeared coarse NWP blocks (e.g. 0.48, 0.48, 0.48 or 0, 0, 0, 0) where Open-Meteo has no local 15m radar
     const m15Bins = m15ByEpochHour.get(epochHour);
     let m15HourSum: number | null = null;
     const isM15FlatBlock = Boolean(
@@ -1446,14 +1488,29 @@ export function fuseWeatherSources(
     );
     if (m15Bins?.length && leadHours >= 0 && leadHours <= 3) {
       m15HourSum = Number(m15Bins.reduce((s, v) => s + v, 0).toFixed(2));
+      // Never let flat-zero coarse NWP interpolation double-dilute an active ensemble/model rain signal
       const skipDryDilution =
-        m15HourSum < 0.08 && ensembleRainProb != null && ensembleRainProb >= 0.5;
+        m15HourSum < 0.08 &&
+        (isM15FlatBlock ||
+          (ensembleRainProb != null && ensembleRainProb >= 0.5) ||
+          (ensembleDrizzleProb >= 0.28 && raw.radarNowcast.verdict !== 'dry_veto'));
       if (!skipDryDilution) {
         const nowcastSig = computeModelRainSignal(m15HourSum, null, null) ?? 0;
         const nowWeight = isM15FlatBlock ? 0.08 : leadHours <= 1 ? 0.32 : 0.2;
         const mmWeight = isM15FlatBlock ? 0.1 : 0.35;
         consensusProb = consensusProb * (1 - nowWeight) + nowcastSig * nowWeight;
         consensusMm = consensusMm * (1 - mmWeight) + m15HourSum * mmWeight;
+      }
+    }
+
+    // Integrate live Open-Meteo `current` active precipitation into +0h when not radar-vetoed
+    if (leadHours === 0 && raw.currentAndNowcast?.current && raw.radarNowcast.verdict !== 'dry_veto') {
+      const curNow = raw.currentAndNowcast.current;
+      const curMm = Math.max(curNow.precipitation ?? 0, curNow.rain ?? 0);
+      if (curMm >= 0.15 || (isPrecipitationWmoCode(curNow.weather_code) && curMm >= 0.08)) {
+        const curSig = computeModelRainSignal(curMm, curNow.weather_code, null) ?? 0.36;
+        consensusProb = Math.max(consensusProb, clamp(curSig, 0.34, 0.62));
+        consensusMm = Math.max(consensusMm, Number(curMm.toFixed(2)));
       }
     }
 
@@ -1793,9 +1850,71 @@ export function fuseWeatherSources(
             : `Clouds ${steerVec.vectorLabel} · neutral air (${airConvergence1e5.toFixed(1)}) · Romps LCL ${cloudBaseLclM}m`,
     };
 
+    // Check active BMKG CAP 1.2 Warning overlap for this exact hour window [epochMs, epochMs + 1h)
+    const activeWarning = backupObs?.activeLocalWarning ?? null;
+    const hourEndMs = epochMs + 3600_000;
+    const bmkgCapOverlaps = Boolean(
+      activeWarning && epochMs < activeWarning.expiresMs && hourEndMs > activeWarning.effectiveMs
+    );
+    const bmkgCapInside = bmkgCapOverlaps && activeWarning?.matchLevel === 'inside_polygon';
+
+    // Check fresh Live Ground METAR observation (<= 90m old) with distance & upwind bearing gating
+    const metar = backupObs?.metar ?? null;
+    const metarFresh = Boolean(metar && metar.ageMinutes <= 90);
+    const metarBearingDeg = metar?.bearingFromUserDeg ?? null;
+    const metarAngDiff =
+      metarBearingDeg != null
+        ? Math.abs(((metarBearingDeg - steerVec.fromDeg + 540) % 360) - 180)
+        : null;
+    const metarIsUpwind = metarAngDiff != null && metarAngDiff <= 55;
+    const metarIsCrosswind = metarAngDiff != null && metarAngDiff > 55;
+    const metarSpreadC =
+      metarFresh && metar?.tempC != null && metar?.dewPointC != null
+        ? Number((metar.tempC - metar.dewPointC).toFixed(1))
+        : null;
+    // Only lock WILL_RAIN from a raining airport when it is truly local (<=8 km),
+    // <=14 km upwind/unopposed by dry overhead radar, or <=22 km corroborated by >=26 dBZ overhead!
+    const metarLocalConfirm = Boolean(
+      metarFresh &&
+        metar!.status === 'raining_now' &&
+        (metar!.distanceKm <= 8 ||
+          (metar!.distanceKm <= 14 &&
+            !(raw.radarNowcast.coverageActive && raw.radarNowcast.overheadDbz < 18) &&
+            (metarBearingDeg == null || metarIsUpwind || raw.radarNowcast.overheadDbz >= 25)) ||
+          (metar!.distanceKm <= 22 && raw.radarNowcast.overheadDbz >= 26))
+    );
+    const metarNearbyRegional = Boolean(
+      metarFresh &&
+        metar!.status === 'raining_now' &&
+        metar!.distanceKm <= 28 &&
+        !metarLocalConfirm
+    );
+    const metarUpwindRaining = Boolean(
+      (leadHours === 0 || leadHours === 1) && metarNearbyRegional && metarIsUpwind
+    );
+    const metarSaturatedNear = Boolean(
+      leadHours === 0 &&
+        metarFresh &&
+        metar &&
+        metar.distanceKm <= 20 &&
+        ((metarSpreadC != null && metarSpreadC <= 1.5) || metar.status === 'raining_now')
+    );
+
     // Gate 3: Atmospheric Physics (Romps LCL Virga + Upper-Air Moisture + CIN Cap + Divergence)
-    const upperAirVeryMoist = rh850Pct != null && rh700Pct != null && rh850Pct >= 75 && rh700Pct >= 70;
-    const cirrusVeto = cloudLowMidPct < 30 && consensusMm < 1.5 && !upperAirVeryMoist;
+    const upperAirVeryMoist = rh850Pct != null && rh700Pct != null && rh850Pct >= 75 && rh700Pct >= 66;
+    const bmkgOvercast = bmkgEntry?.cloudCover != null && bmkgEntry.cloudCover >= 75;
+    const saturatedBoundaryLayer =
+      (cloudBaseLclM <= 650 &&
+        dewSpreadC <= 2.8 &&
+        (rh700Pct == null || rh700Pct >= 62) &&
+        (avgCloud >= 65 || cloudLowMidPct >= 45 || bmkgOvercast)) ||
+      (metarSaturatedNear && dewPointC >= 20.5 && (rh700Pct == null || rh700Pct >= 60));
+    const cirrusVeto =
+      cloudLowMidPct < 30 &&
+      consensusMm < 1.5 &&
+      !upperAirVeryMoist &&
+      !saturatedBoundaryLayer &&
+      !metarUpwindRaining;
     const virgaVeto =
       !upperAirVeryMoist &&
       ((dewPointC < 18.0 && dewSpreadC > 5.5) || dewSpreadC > 8.8 || cloudBaseLclM >= 2000) &&
@@ -1803,8 +1922,13 @@ export function fuseWeatherSources(
     const midAirDryEntrainment =
       rh700Pct != null && rh700Pct < 48 && cloudBaseLclM > 750 && consensusMm < 1.8;
     const cinCapSuppress = avgCin >= 120 && consensusMm < 1.5;
+    // In a saturated tropical coastal boundary layer (LCL <=650m, T-Td <=2.8°C, moist aloft),
+    // negative 10m convergence (C <= -2.5) reflects rain-cooled outflow or morning land-breeze friction,
+    // NOT synoptic drying subsidence — do NOT suppress rain probability there!
     const subsidenceWarn =
-      (pressureDelta3h >= 2.2 || airConvergence1e5 <= -2.5) && consensusMm < 1.5;
+      !saturatedBoundaryLayer &&
+      (pressureDelta3h >= 2.2 || airConvergence1e5 <= -2.5) &&
+      consensusMm < 1.5;
     const physicsVeto = cirrusVeto || virgaVeto;
 
     if (virgaVeto) {
@@ -1846,11 +1970,13 @@ export function fuseWeatherSources(
             ? `Dry 3km air entrainment (RH700 ${rh700Pct}%)`
             : cinCapSuppress
               ? `Convective lid active (CIN ${avgCin} J/kg suppresses initiation)`
-              : airConvergence1e5 <= -2.5
+              : subsidenceWarn && airConvergence1e5 <= -2.5
                 ? `Sinking air diverging (${airConvergence1e5.toFixed(1)})`
-                : airConvergence1e5 >= 2.5
-                  ? `Rising air converging (+${airConvergence1e5.toFixed(1)})`
-                  : `Romps LCL ${cloudBaseLclM}m · Cloud L/M ${cloudLowMidPct}%`,
+                : saturatedBoundaryLayer && airConvergence1e5 <= -2.5
+                  ? `Saturated warm-rain layer (LCL ${cloudBaseLclM}m · coastal/rain outflow ${airConvergence1e5.toFixed(1)})`
+                  : airConvergence1e5 >= 2.5
+                    ? `Rising air converging (+${airConvergence1e5.toFixed(1)})`
+                    : `Romps LCL ${cloudBaseLclM}m · Cloud L/M ${cloudLowMidPct}%`,
     });
 
     gates.push({
@@ -1859,7 +1985,7 @@ export function fuseWeatherSources(
       status:
         airMotionState === 'converging_rising' || upwindAdvectionSignal >= 0.45
           ? 'pass'
-          : airMotionState === 'diverging_sinking' || (rh700Pct != null && rh700Pct < 50)
+          : (!saturatedBoundaryLayer && airMotionState === 'diverging_sinking') || (rh700Pct != null && rh700Pct < 50)
             ? 'warn'
             : 'pass',
       detail: `${steerVec.vectorLabel} · C=${airConvergence1e5 >= 0 ? '+' : ''}${airConvergence1e5.toFixed(1)}${rh700Pct != null ? ` · RH700 ${rh700Pct}%` : ''}`,
@@ -1884,42 +2010,6 @@ export function fuseWeatherSources(
               : 'Single-run flip-flop (yesterday dry)',
       });
     }
-
-    // Check active BMKG CAP 1.2 Warning overlap for this exact hour window [epochMs, epochMs + 1h)
-    const activeWarning = backupObs?.activeLocalWarning ?? null;
-    const hourEndMs = epochMs + 3600_000;
-    const bmkgCapOverlaps = Boolean(
-      activeWarning && epochMs < activeWarning.expiresMs && hourEndMs > activeWarning.effectiveMs
-    );
-    const bmkgCapInside = bmkgCapOverlaps && activeWarning?.matchLevel === 'inside_polygon';
-
-    // Check fresh Live Ground METAR observation (<= 90m old) with distance & upwind bearing gating
-    const metar = backupObs?.metar ?? null;
-    const metarFresh = Boolean(metar && metar.ageMinutes <= 90);
-    const metarBearingDeg = metar?.bearingFromUserDeg ?? null;
-    const metarAngDiff =
-      metarBearingDeg != null
-        ? Math.abs(((metarBearingDeg - steerVec.fromDeg + 540) % 360) - 180)
-        : null;
-    const metarIsUpwind = metarAngDiff != null && metarAngDiff <= 55;
-    const metarIsCrosswind = metarAngDiff != null && metarAngDiff > 55;
-    // Only lock WILL_RAIN from a raining airport when it is truly local (<=8 km),
-    // <=14 km upwind/unopposed by dry overhead radar, or <=22 km corroborated by >=26 dBZ overhead!
-    const metarLocalConfirm = Boolean(
-      metarFresh &&
-        metar!.status === 'raining_now' &&
-        (metar!.distanceKm <= 8 ||
-          (metar!.distanceKm <= 14 &&
-            !(raw.radarNowcast.coverageActive && raw.radarNowcast.overheadDbz < 18) &&
-            (metarBearingDeg == null || metarIsUpwind || raw.radarNowcast.overheadDbz >= 25)) ||
-          (metar!.distanceKm <= 22 && raw.radarNowcast.overheadDbz >= 26))
-    );
-    const metarNearbyRegional = Boolean(
-      metarFresh &&
-        metar!.status === 'raining_now' &&
-        metar!.distanceKm <= 28 &&
-        !metarLocalConfirm
-    );
 
     // Gate 5: Live RainViewer Doppler Radar & 15-Min Nowcast Judge (+0h and +1h only, ETA-routed!)
     let radarVerdictForHour: RadarNowcastVerdict | null = null;
@@ -2073,6 +2163,13 @@ export function fuseWeatherSources(
             detail: 'No upwind radar echo yet (45 km clear)',
           });
         }
+      } else if (leadHours === 0 && rn.verdict === 'no_coverage') {
+        gates.push({
+          id: 'radar',
+          label: 'Live Doppler',
+          status: 'warn',
+          detail: 'No radar coverage in local tile — relying on models & ground obs',
+        });
       }
     }
 
@@ -2101,11 +2198,20 @@ export function fuseWeatherSources(
       consensusMm = Math.max(consensusMm, Number((Math.min(spatialMaxMm, 2.5) * 0.28).toFixed(2)));
     }
     if (spatialRingActive && (spatialWetPoints >= 2 || (leadHours >= 0 && leadHours <= 24))) {
+      const spatialStatus =
+        spatialWetPoints >= 2
+          ? 'pass'
+          : (spatialWetPoints === 1 && spatialMaxMm >= 0.4) || spatialMaxMm >= 0.15
+            ? 'warn'
+            : 'veto';
       gates.push({
         id: 'spatial',
         label: 'Spatial ±11km',
-        status: spatialWetPoints >= 2 ? 'pass' : spatialWetPoints === 1 && spatialMaxMm >= 0.4 ? 'warn' : 'veto',
-        detail: `${spatialWetPoints}/${spatialRing.length} pts wet · vicinity ${vicinityRainProb}% · peak ${spatialMaxMm.toFixed(1)} mm`,
+        status: spatialStatus,
+        detail:
+          spatialWetPoints === 0 && spatialMaxMm >= 0.15
+            ? `0/${spatialRing.length} pts ≥0.25mm · light trace peak ${spatialMaxMm.toFixed(1)} mm`
+            : `${spatialWetPoints}/${spatialRing.length} pts wet · vicinity ${vicinityRainProb}% · peak ${spatialMaxMm.toFixed(1)} mm`,
       });
     }
 
@@ -2125,6 +2231,39 @@ export function fuseWeatherSources(
       }
       consensusProb = Math.max(consensusProb, floorProb);
       consensusMm = Math.max(consensusMm, precipP50Mm, 0.22);
+    }
+
+    // Anti-False-Negative Backup 2B: Saturated Tropical Warm-Rain Coalescence Recall
+    // Catches shallow monsoon/coastal light rain & drizzle (e.g. Bekasi 06:38 WIB: LCL 378m, 26°C/25°C,
+    // Overcast, RH700 73%, CSGD 43% drizzle / 27% rain, 2/12 centers wet) that coarse 25km NWP smears below 0.3mm.
+    // Bounded honestly to RAIN_WATCH (32%–50%) — NEVER forces WILL_RAIN without hard physical confirmation.
+    let warmRainRescued = false;
+    const warmRainSignalCount =
+      (prelimCsgd.drizzleOnsetProbPct >= 30 ? 1 : 0) +
+      (prelimCsgd.measurableRainProbPct >= 20 ? 1 : 0) +
+      (modelsAgreeingRain >= 2 ? 1 : 0) +
+      (spatialMaxMm >= 0.15 ? 1 : 0) +
+      (ensembleDrizzleProb >= 0.28 ? 1 : 0);
+    if (
+      saturatedBoundaryLayer &&
+      dewPointC >= 21.0 &&
+      warmRainSignalCount >= 2 &&
+      !physicsVeto &&
+      !radarHardVeto
+    ) {
+      const warmFloor = clamp(
+        0.28 +
+          0.32 * (prelimCsgd.measurableRainProbPct / 100) +
+          0.1 * Math.min(1, modelsAgreeingRain / 3) +
+          (leadHours === 0 && !raw.radarNowcast.coverageActive ? 0.02 : 0),
+        0.32,
+        0.5
+      );
+      if (warmFloor > consensusProb + 0.03) {
+        warmRainRescued = true;
+      }
+      consensusProb = Math.max(consensusProb, warmFloor);
+      consensusMm = Math.max(consensusMm, Number(Math.max(precipP75Mm, 0.15).toFixed(2)));
     }
 
     // Anti-False-Negative Backup 3: Official BMKG Live Nowcast CAP 1.2 Regional Watch Gate
@@ -2195,6 +2334,7 @@ export function fuseWeatherSources(
 
     // Anti-False-Negative Backup 4: Live Ground METAR Station Observation Gate (+0h/+1h)
     let metarForcedConfirm = false;
+    let metarUpwindWatch = false;
     if (metarFresh && metar && (leadHours === 0 || leadHours === 1)) {
       if (metarLocalConfirm) {
         if (leadHours === 0) {
@@ -2221,8 +2361,25 @@ export function fuseWeatherSources(
         // NEVER force WILL_RAIN on a dry street! Weight by upwind vs crosswind/downwind bearing.
         if (metarIsUpwind) {
           const cap = leadHours === 1 ? 0.68 : 0.58;
-          const lifted = Math.min(cap, consensusProb + (leadHours === 1 ? 0.14 : 0.08));
+          const upwindFloor =
+            !radarHardVeto && metar.distanceKm <= 20
+              ? leadHours === 0
+                ? metar.distanceKm <= 16 && !raw.radarNowcast.coverageActive
+                  ? 0.44
+                  : 0.38
+                : 0.36
+              : 0;
+          const lifted = Math.min(
+            cap,
+            Math.max(upwindFloor, consensusProb + (leadHours === 1 ? 0.14 : 0.08))
+          );
+          if (lifted > consensusProb + 0.02) {
+            metarUpwindWatch = true;
+          }
           consensusProb = Math.max(consensusProb, lifted);
+          if (leadHours === 0 && upwindFloor > 0) {
+            consensusMm = Math.max(consensusMm, 0.2);
+          }
           gates.push({
             id: 'metar',
             label: 'Ground METAR',
@@ -2249,17 +2406,27 @@ export function fuseWeatherSources(
           detail: metar.summary,
         });
       } else if (metar.status === 'dry_observed' && leadHours === 0) {
-        // If airport <= 15 km is bone dry AND radar is not wet AND m15 is 0, cap exact-point false alarm <= 52%
+        const metarHumid = metarSpreadC != null && metarSpreadC <= 1.5;
+        const metarVeryLocal = metar.distanceKm <= 8;
         const radarWet =
           radarVerdictForHour === 'confirmed_overhead' || radarVerdictForHour === 'approaching';
-        if (metar.distanceKm <= 15 && !radarWet && (isM15FlatBlock || m15HourSum == null || m15HourSum < 0.08) && !bmkgCapInside) {
+        // Only let a dry airport cap probability when truly local (<=8 km) OR corroborated by active radar coverage
+        if (
+          (metarVeryLocal || (metar.distanceKm <= 15 && raw.radarNowcast.coverageActive)) &&
+          !radarWet &&
+          (isM15FlatBlock || m15HourSum == null || m15HourSum < 0.08) &&
+          !bmkgCapInside
+        ) {
           consensusProb = Math.min(consensusProb, 0.52);
         }
         gates.push({
           id: 'metar',
           label: 'Ground METAR',
-          status: 'pass',
-          detail: metar.summary,
+          status: metarVeryLocal && !metarHumid ? 'pass' : 'warn',
+          detail:
+            metarVeryLocal && !metarHumid
+              ? metar.summary
+              : `${metar.summary}${!metarVeryLocal ? ' · distant station (local rain still possible)' : ' · saturated air (≤1.5°C spread)'}`,
         });
       }
     }
@@ -2327,6 +2494,11 @@ export function fuseWeatherSources(
         judgementReason = `Dry/light overhead now — ${raw.radarNowcast.approachingDbz1h} dBZ storm ${raw.radarNowcast.nearestUpwindKm ?? '?'} km upwind (ETA ~${raw.radarNowcast.rainEtaMinutes ?? 50} min) builds risk into the next hour.`;
       } else if (bmkgCapWatchOnly && activeWarning) {
         judgementReason = `BMKG regional watch active (${activeWarning.event}), but live overhead radar & models do not confirm rain at your exact street yet — monitor radar.`;
+      } else if (metarUpwindWatch && metar) {
+        judgementReason = `Live upwind ground station (${metar.summary}) reports active rain moving ${steerVec.vectorLabel} — passing rain or drizzle likely in your area.`;
+      } else if (warmRainRescued) {
+        const radarNote = leadHours === 0 && !raw.radarNowcast.coverageActive ? ' · Doppler radar offline' : '';
+        judgementReason = `Saturated warm-rain air (LCL ${cloudBaseLclM}m, Td ${dewPointC.toFixed(0)}°C, RH700 ${rh700Pct ?? '--'}%) + ${prelimCsgd.drizzleOnsetProbPct}% CSGD drizzle (${modelsAgreeingRain}/${totalActiveModels} centers wet${radarNote}) — passing drizzle or light rain possible.`;
       } else {
         judgementReason = `Scattered/borderline signal (${modelsAgreeingRain}/${totalActiveModels} centers agree) — keep an umbrella handy.`;
       }
@@ -2365,7 +2537,13 @@ export function fuseWeatherSources(
       vicinityRainProb,
       rainVerdict,
       'commute',
-      hasLiveConfirm
+      hasLiveConfirm,
+      {
+        csgdDrizzlePct: csgd.drizzleOnsetProbPct,
+        csgdRainPct: csgd.measurableRainProbPct,
+        radarCoverageActive: leadHours === 0 ? raw.radarNowcast.coverageActive : undefined,
+        saturatedLowCloud: saturatedBoundaryLayer,
+      }
     ).state;
 
     hourly.push({
@@ -2555,10 +2733,18 @@ export function fuseWeatherSources(
     };
   } else {
     const maxProb = upcoming24.length ? Math.max(...upcoming24.map((h) => h.consensusRainProb)) : 0;
+    const maxDrizzle = upcoming24.length
+      ? Math.max(...upcoming24.map((h) => h.csgd.drizzleOnsetProbPct))
+      : 0;
+    const allDefiniteDry =
+      upcoming24.length > 0 && upcoming24.every((h) => h.selectiveVerdict === 'DEFINITE_DRY');
     nextRainAlert = {
       verdict: 'DRY',
-      headline: 'CONFIRMED DRY NEXT 24H',
-      subline: `Peak chance only ${maxProb}% across all global models & ${ensembleMembers.length || 206}-member EPS`,
+      headline: allDefiniteDry && maxProb <= 10 ? 'CONFIRMED DRY NEXT 24H' : 'MOSTLY DRY NEXT 24H (LOW RISK)',
+      subline:
+        allDefiniteDry && maxProb <= 10
+          ? `Peak chance only ${maxProb}% across all global models & ${ensembleMembers.length || 206}-member EPS`
+          : `Peak exact chance ${maxProb}% (CSGD drizzle tail up to ${maxDrizzle}%) — spotty light drizzle still possible`,
       targetHourLabel: upcoming24[0]?.hourLabel ?? null,
       targetWindowLabel: upcoming24[0]?.windowLabel ?? null,
       targetDateKey: upcoming24[0]?.dateKey ?? null,
@@ -2568,7 +2754,10 @@ export function fuseWeatherSources(
       modelsAgreeing: 0,
       totalModels: upcoming24[0]?.totalActiveModels ?? 0,
       ensemblePct: upcoming24[0]?.ensembleRainProb ?? null,
-      judgementReason: 'All atmospheric & ensemble gates confirm dry conditions.',
+      judgementReason:
+        allDefiniteDry && maxProb <= 10
+          ? 'All atmospheric & ensemble gates confirm dry conditions.'
+          : 'Models lean mostly dry, but weak drizzle/uncertainty tail remains — not a 100% dry guarantee.',
     };
   }
 
@@ -2767,15 +2956,14 @@ export function fuseWeatherSources(
   const radarNowcast = raw.rainViewer?.radar?.nowcast ?? [];
   sourcesAudit.push({
     id: 'rainviewer_radar',
-    name: 'RainViewer Zoom-7 Doppler Reflectivity Sampler',
+    name: 'RainViewer Zoom-7 Doppler Reflectivity Sampler (Universal Blue)',
     shortName: 'Doppler dBZ',
     provider: 'Global Weather Radar Mosaic',
     category: 'Nowcast/Radar',
     weightPct: 0,
     tempMaeC: null,
     brierScore: null,
-    status:
-      raw.radarNowcast.verdict !== 'no_coverage' || radarPast.length > 0 ? 'online' : 'partial',
+    status: raw.radarNowcast.coverageActive ? 'online' : radarPast.length > 0 ? 'partial' : 'degraded',
     currentTempC: null,
     currentPrecipMm: null,
     horizonHours: radarPast.length,

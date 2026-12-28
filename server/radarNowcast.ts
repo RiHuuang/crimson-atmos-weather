@@ -38,36 +38,37 @@ export function latLonToTilePixel(lat: number, lon: number, zoom = 7): TilePixel
 }
 
 /**
- * Decode RainViewer Scheme 0 ("Original", smooth=0, snow=0) RGBA pixels
+ * Decode RainViewer Universal Blue (Scheme 2, smooth=0, snow=0) & legacy Scheme 0 RGBA pixels
  * into approximate Doppler reflectivity in dBZ.
- * Verified empirically against live RainViewer 8-bit RGBA PNG tiles:
+ * Verified empirically against live post-2026 RainViewer 8-bit RGBA PNG tiles:
  *  - alpha == 0: no echo (0 dBZ)
  *  - alpha < 200: tan/beige semi-transparent mist/virga (~15 dBZ, <0.3 mm/h)
- *  - #88DDEE light cyan: ~22 dBZ (~0.6 mm/h light rain)
- *  - #00A3E0 sky blue: ~28 dBZ (~2 mm/h moderate rain)
- *  - #0077AA / #005588 deep blue: ~35 dBZ (~6 mm/h steady/heavy rain)
- *  - #FFEE00 yellow: ~43 dBZ (~18 mm/h heavy storm)
+ *  - #88DDEE / #51C5E8 light cyan: ~22 dBZ (~0.6 mm/h light rain)
+ *  - #00A3E0 / #36BAE5 sky blue: ~28 dBZ (~2 mm/h moderate rain)
+ *  - #0088BF / #0077AA / #005588 deep blue: ~35 dBZ (~6 mm/h steady rain)
+ *  - #004768 dark navy blue: ~38 dBZ (~10 mm/h heavy rain)
+ *  - #FFEE00 / #FFD200 yellow: ~43 dBZ (~18 mm/h heavy storm)
  *  - orange / red / magenta: 46..55+ dBZ (intense storm / hail)
  */
 export function classifyRainViewerPixel(r: number, g: number, b: number, a: number): number {
   if (a < 20) return 0;
   if (a < 200) return 15; // Mist / virga / sub-measurable light trace
 
-  // Magenta / extreme hail core
-  if (r >= 170 && b >= 170 && g < 120) return 55;
-  // Red core
-  if (r >= 180 && g < 85 && b < 85) return 50;
-  // Orange heavy storm
+  // Magenta / white-pink extreme hail core
+  if ((r >= 170 && b >= 170 && g < 130) || (r >= 230 && g >= 230 && b >= 230)) return 55;
+  // Red / crimson storm core
+  if (r >= 160 && g < 85 && b < 85) return 50;
+  // Orange / gold heavy storm
   if (r >= 200 && g >= 85 && g < 200 && b < 90) return 46;
   // Yellow intense rain
   if (r >= 200 && g >= 200 && b < 110) return 43;
   // Green moderate-heavy
   if (g >= 145 && r < 140 && b < 140) return 36;
-  // Deep blue steady/heavy rain (#005588, #0077AA)
-  if (b >= 110 && g < 145 && r < 70) return 35;
-  // Sky blue moderate rain (#00A3E0)
+  // Deep & dark navy blue steady-to-heavy rain (#004768 -> 38 dBZ, #005588/#0077AA/#0088BF -> 35 dBZ)
+  if (b >= 65 && b > g && g < 145 && r < 70) return b < 110 ? 38 : 35;
+  // Sky blue moderate rain (#00A3E0, #36BAE5)
   if (b >= 180 && g >= 140 && r < 80) return 28;
-  // Light cyan light rain (#88DDEE)
+  // Light cyan light rain (#88DDEE, #51C5E8)
   if (b >= 185 && g >= 180 && r >= 80) return 22;
   // Any other opaque non-zero echo
   return 20;
@@ -181,6 +182,75 @@ async function fetchTileRgba(url: string): Promise<Uint8ClampedArray | null> {
   return decodePngRgbaNode(url);
 }
 
+export interface StitchedRadarPatch {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  centerPx: number;
+  centerPy: number;
+  kmPerPx: number;
+}
+
+/**
+ * Compute tile offsets (dx, dy) around (tileX, tileY) required so a circular search radius
+ * of `marginPx` around `(px, py)` never clips at a Web Mercator tile boundary.
+ * E.g. Bekasi Utara sits at px=11 on zoom-7 tile (102, 66), so W->E upwind storms
+ * 15–45 km West live on tile (101, 66) -> returns dx in [-1, 0].
+ */
+export function getRequiredTileOffsets(
+  px: number,
+  py: number,
+  marginPx: number
+): { dxList: number[]; dyList: number[] } {
+  const dxList = [0];
+  if (px < marginPx) dxList.unshift(-1);
+  if (px + marginPx > 255) dxList.push(1);
+
+  const dyList = [0];
+  if (py < marginPx) dyList.unshift(-1);
+  if (py + marginPx > 255) dyList.push(1);
+
+  return { dxList, dyList };
+}
+
+export function stitchRadarTiles(
+  tiles: Array<{ dx: number; dy: number; rgba: Uint8ClampedArray | null }>,
+  dxList: number[],
+  dyList: number[],
+  px: number,
+  py: number,
+  kmPerPx: number
+): StitchedRadarPatch | null {
+  const anyValid = tiles.some((t) => t.rgba != null);
+  if (!anyValid) return null;
+
+  const minDx = Math.min(...dxList);
+  const minDy = Math.min(...dyList);
+  const width = dxList.length * 256;
+  const height = dyList.length * 256;
+  const rgba = new Uint8ClampedArray(width * height * 4);
+
+  for (const t of tiles) {
+    if (!t.rgba) continue;
+    const colOff = (t.dx - minDx) * 256;
+    const rowOff = (t.dy - minDy) * 256;
+    for (let y = 0; y < 256; y++) {
+      const srcStart = y * 256 * 4;
+      const dstStart = ((rowOff + y) * width + colOff) * 4;
+      rgba.set(t.rgba.subarray(srcStart, srcStart + 256 * 4), dstStart);
+    }
+  }
+
+  return {
+    rgba,
+    width,
+    height,
+    centerPx: (0 - minDx) * 256 + px,
+    centerPy: (0 - minDy) * 256 + py,
+    kmPerPx,
+  };
+}
+
 interface FrameSample {
   tileHasAnyEcho: boolean;
   overheadMaxDbz: number;
@@ -194,13 +264,12 @@ interface FrameSample {
   corridorWetFrac: number;
 }
 
-function analyzeTileFrame(
-  rgba: Uint8ClampedArray,
-  coords: TilePixelCoords,
+export function analyzeTilePatch(
+  patch: StitchedRadarPatch,
   windDirFromDeg: number,
   westJavaCorridor: boolean
 ): FrameSample {
-  const { px, py, kmPerPx } = coords;
+  const { rgba, width, height, centerPx: px, centerPy: py, kmPerPx } = patch;
   const overheadRadiusPx = Math.max(3, Math.round(6 / kmPerPx));
   const nearRadiusPx = Math.max(6, Math.round(16 / kmPerPx));
   const corridorRadiusPx = Math.max(12, Math.round(28 / kmPerPx));
@@ -234,9 +303,9 @@ function analyzeTileFrame(
   let corridorCount = 0;
 
   const yMin = Math.max(0, py - upwindMaxPx);
-  const yMax = Math.min(255, py + upwindMaxPx);
+  const yMax = Math.min(height - 1, py + upwindMaxPx);
   const xMin = Math.max(0, px - upwindMaxPx);
-  const xMax = Math.min(255, px + upwindMaxPx);
+  const xMax = Math.min(width - 1, px + upwindMaxPx);
 
   for (let y = yMin; y <= yMax; y++) {
     for (let x = xMin; x <= xMax; x++) {
@@ -245,7 +314,7 @@ function analyzeTileFrame(
       const dist = Math.hypot(dx, dy);
       if (dist > upwindMaxPx) continue;
 
-      const idx = (y * 256 + x) * 4;
+      const idx = (y * width + x) * 4;
       const dbz = classifyRainViewerPixel(rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]);
 
       if (dist <= overheadRadiusPx) {
@@ -330,29 +399,29 @@ export function unavailableRadarTelemetry(): RadarNowcastTelemetry {
 
 /**
  * 2D normalized cross-correlation optical-flow block matching between two consecutive
- * RainViewer frames (e.g., t-20m -> t-0m) over a ±6 px shift window around (px, py).
+ * RainViewer stitched patches (e.g., t-20m -> t-0m) over a ±6 px shift window around (centerPx, centerPy).
  * Estimates actual empirical echo velocity vector directly from radar reflectivity fields.
  */
 function estimateRadarOpticalFlow(
-  rgbaPrev: Uint8ClampedArray,
-  rgbaCurr: Uint8ClampedArray,
-  coords: TilePixelCoords,
+  prevPatch: StitchedRadarPatch,
+  currPatch: StitchedRadarPatch,
   dtMinutes: number
 ): { speedKmh: number; toDeg: number; corr: number } | null {
-  if (dtMinutes <= 0) return null;
-  const { px, py, kmPerPx } = coords;
+  if (dtMinutes <= 0 || prevPatch.width !== currPatch.width || prevPatch.height !== currPatch.height) {
+    return null;
+  }
+  const { width, height, centerPx: px, centerPy: py, kmPerPx } = currPatch;
   const halfPatch = 24;
   const maxShift = 6;
 
-  // Build local dBZ grids for patch + margin
   const x0 = Math.max(maxShift, px - halfPatch);
-  const x1 = Math.min(255 - maxShift, px + halfPatch);
+  const x1 = Math.min(width - 1 - maxShift, px + halfPatch);
   const y0 = Math.max(maxShift, py - halfPatch);
-  const y1 = Math.min(255 - maxShift, py + halfPatch);
+  const y1 = Math.min(height - 1 - maxShift, py + halfPatch);
   if (x1 - x0 < 12 || y1 - y0 < 12) return null;
 
   const dbzAt = (buf: Uint8ClampedArray, x: number, y: number): number => {
-    const i = (y * 256 + x) * 4;
+    const i = (y * width + x) * 4;
     return classifyRainViewerPixel(buf[i], buf[i + 1], buf[i + 2], buf[i + 3]);
   };
 
@@ -361,7 +430,7 @@ function estimateRadarOpticalFlow(
   let sumPrevSq = 0;
   for (let y = y0; y <= y1; y += 2) {
     for (let x = x0; x <= x1; x += 2) {
-      const v = dbzAt(rgbaPrev, x, y);
+      const v = dbzAt(prevPatch.rgba, x, y);
       if (v >= 20) wetCount++;
       sumPrevSq += v * v;
     }
@@ -378,8 +447,8 @@ function estimateRadarOpticalFlow(
       let sumCurrSq = 0;
       for (let y = y0; y <= y1; y += 2) {
         for (let x = x0; x <= x1; x += 2) {
-          const vp = dbzAt(rgbaPrev, x, y);
-          const vc = dbzAt(rgbaCurr, x + dx, y + dy);
+          const vp = dbzAt(prevPatch.rgba, x, y);
+          const vc = dbzAt(currPatch.rgba, x + dx, y + dy);
           dot += vp * vc;
           sumCurrSq += vc * vc;
         }
@@ -421,29 +490,57 @@ export async function sampleLiveRadarNowcast(
   const host = meta?.host ?? 'https://tilecache.rainviewer.com';
   if (!past.length) return unavailableRadarTelemetry();
 
-  const recentFrames = past.slice(-3); // t-20m, t-10m, t-0m
-  const coords = latLonToTilePixel(lat, lon, 7);
+  const zoom = 7;
+  const nTiles = Math.pow(2, zoom);
+  const coords = latLonToTilePixel(lat, lon, zoom);
   const westJavaCorridor = isInWestJavaRegion(lat, lon);
+  const upwindMaxPx = Math.max(18, Math.round(45 / coords.kmPerPx));
+  const { dxList, dyList } = getRequiredTileOffsets(coords.px, coords.py, upwindMaxPx);
+  const multiTile = dxList.length * dyList.length > 1;
+  // Use 2 frames (t-20m, t-0m) when stitching multi-tile borders to stay light on tile bandwidth
+  const recentFrames = multiTile && past.length >= 3
+    ? [past[past.length - 3], past[past.length - 1]]
+    : past.slice(-3);
 
-  const urls = recentFrames.map(
-    (f) => `${host}${f.path}/256/7/${coords.tileX}/${coords.tileY}/0/0_0.png`
+  const stitchedFrames = await Promise.all(
+    recentFrames.map(async (f) => {
+      const tileCoords: Array<{ dx: number; dy: number; url: string }> = [];
+      for (const dy of dyList) {
+        const ty = coords.tileY + dy;
+        if (ty < 0 || ty >= nTiles) continue;
+        for (const dx of dxList) {
+          const tx = (coords.tileX + dx + nTiles) % nTiles;
+          // Official RainViewer post-Jan-2026 Universal Blue (Scheme 2), smooth=0, snow=0
+          tileCoords.push({
+            dx,
+            dy,
+            url: `${host}${f.path}/256/${zoom}/${tx}/${ty}/2/0_0.png`,
+          });
+        }
+      }
+      const fetched = await Promise.all(
+        tileCoords.map(async (tc) => ({
+          dx: tc.dx,
+          dy: tc.dy,
+          rgba: await fetchTileRgba(tc.url),
+        }))
+      );
+      const patch = stitchRadarTiles(fetched, dxList, dyList, coords.px, coords.py, coords.kmPerPx);
+      return patch ? { patch, timeSec: f.time } : null;
+    })
   );
 
-  const decoded = await Promise.all(urls.map((u) => fetchTileRgba(u)));
+  const validDecoded = stitchedFrames.filter(
+    (x): x is { patch: StitchedRadarPatch; timeSec: number } => x != null
+  );
 
   // Compute empirical 2D cross-correlation optical flow between earliest & latest valid frames
   let opticalFlow: { speedKmh: number; toDeg: number; corr: number } | null = null;
-  const validDecoded: Array<{ rgba: Uint8ClampedArray; timeSec: number }> = [];
-  for (let i = 0; i < decoded.length; i++) {
-    if (decoded[i]) {
-      validDecoded.push({ rgba: decoded[i]!, timeSec: recentFrames[i].time });
-    }
-  }
   if (validDecoded.length >= 2) {
     const first = validDecoded[0];
     const last = validDecoded[validDecoded.length - 1];
     const dtMin = Math.max(5, (last.timeSec - first.timeSec) / 60);
-    opticalFlow = estimateRadarOpticalFlow(first.rgba, last.rgba, coords, dtMin);
+    opticalFlow = estimateRadarOpticalFlow(first.patch, last.patch, dtMin);
   }
 
   // Blend empirical radar optical flow (60%) with 700-850 hPa steering wind (40%) when available
@@ -471,7 +568,7 @@ export async function sampleLiveRadarNowcast(
 
   const validSamples: FrameSample[] = [];
   for (const item of validDecoded) {
-    validSamples.push(analyzeTileFrame(item.rgba, coords, effFromDeg, westJavaCorridor));
+    validSamples.push(analyzeTilePatch(item.patch, effFromDeg, westJavaCorridor));
   }
 
   if (!validSamples.length) return unavailableRadarTelemetry();
@@ -498,7 +595,7 @@ export async function sampleLiveRadarNowcast(
   }
 
   let verdict: RadarNowcastVerdict = 'no_coverage';
-  let summary = 'No active Doppler echoes in surrounding 300 km tile';
+  let summary = 'No Doppler radar coverage in local tile (blind — check sky)';
   const overheadConfirmed = overheadDbz >= 22 && latest.overheadWetFrac >= 0.12;
   const upwindKm = latest.nearestUpwindKm;
   const rainEtaMinutes = computeRainEtaMinutes(

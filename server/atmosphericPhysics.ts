@@ -389,6 +389,13 @@ export interface SelectiveDecision {
   guidance: string;
 }
 
+export interface SelectiveVerdictContext {
+  csgdDrizzlePct?: number;
+  csgdRainPct?: number;
+  radarCoverageActive?: boolean;
+  saturatedLowCloud?: boolean;
+}
+
 /**
  * Chow's (1970) 3-State Selective Classification paired with Richardson's (2000) Cost–Loss theorem.
  */
@@ -397,9 +404,14 @@ export function evaluateSelectiveVerdict(
   vicinityProbPct: number,
   rainVerdict: RainVerdict,
   profile: CostLossProfile,
-  hasLiveConfirm = false
+  hasLiveConfirm = false,
+  context?: SelectiveVerdictContext
 ): SelectiveDecision {
   const cfg = COST_LOSS_PRESETS[profile];
+  const csgdDrizzle = context?.csgdDrizzlePct ?? 0;
+  const csgdRain = context?.csgdRainPct ?? 0;
+  const radarBlind = context?.radarCoverageActive === false;
+  const saturatedLowCloud = Boolean(context?.saturatedLowCloud);
 
   if (hasLiveConfirm || (rainVerdict === 'WILL_RAIN' && exactProbPct >= cfg.pHigh)) {
     return {
@@ -422,29 +434,48 @@ export function evaluateSelectiveVerdict(
     };
   }
 
-  if (exactProbPct <= cfg.pLow && vicinityProbPct < 35 && rainVerdict === 'DRY') {
+  // Block false DEFINITE_DRY when CSGD ensemble tail shows meaningful drizzle/rain mass
+  // or when saturated tropical low clouds sit under blind Doppler radar.
+  const hasDryBlocker =
+    csgdDrizzle >= 25 ||
+    csgdRain >= 15 ||
+    (saturatedLowCloud && radarBlind && (exactProbPct >= 5 || csgdDrizzle >= 18));
+
+  if (exactProbPct <= cfg.pLow && vicinityProbPct < 35 && rainVerdict === 'DRY' && !hasDryBlocker) {
     return {
       state: 'DEFINITE_DRY',
       shouldAct: false,
       label: 'DEFINITE DRY',
-      guidance: 'Below lower dry cutoff — safe to plan outdoor activities.',
+      guidance: radarBlind
+        ? 'Below lower dry cutoff with dry ensemble tail (note: local Doppler radar offline).'
+        : 'Below lower dry cutoff — safe to plan outdoor activities.',
     };
   }
 
   const shouldAct =
     exactProbPct >= cfg.actionThreshold ||
-    (profile === 'outdoor' && vicinityProbPct >= 55);
+    (profile === 'outdoor' && (vicinityProbPct >= 55 || csgdRain >= 25));
+
+  const radarSuffix = radarBlind ? ' Local Doppler radar has no coverage.' : '';
+  let guidance: string;
+  if (hasDryBlocker && exactProbPct <= cfg.pLow) {
+    guidance =
+      csgdDrizzle >= 25
+        ? `CSGD shows ${csgdDrizzle}% drizzle / ${csgdRain}% rain tail — cannot confirm dry.${radarSuffix}`
+        : `Saturated low cloud base while Doppler radar is offline — passing drizzle or light rain possible.`;
+  } else if (profile === 'strict') {
+    guidance = `In abstention band (${cfg.pLow}%–${cfg.pHigh}%) — no binary promise; inspect live sky & p25–p75 range.${radarSuffix}`;
+  } else if (shouldAct) {
+    guidance = `Above your ${cfg.actionThreshold}% C/L action line — carry an umbrella, though dry pockets remain.`;
+  } else {
+    guidance = `Below your ${cfg.actionThreshold}% C/L line — watch live sky/radar before leaving.${radarSuffix}`;
+  }
 
   return {
     state: 'UNCERTAIN_ABSTAIN',
     shouldAct,
-    label: 'UNCERTAIN — CHECK RADAR',
-    guidance:
-      profile === 'strict'
-        ? `In abstention band (${cfg.pLow}%–${cfg.pHigh}%) — no binary promise; inspect live radar & p25–p75 range.`
-        : shouldAct
-          ? `Above your ${cfg.actionThreshold}% C/L action line — carry an umbrella, but dry pockets remain.`
-          : `Below your ${cfg.actionThreshold}% C/L line — watch live radar before leaving.`,
+    label: radarBlind ? 'UNCERTAIN — CHECK SKY' : 'UNCERTAIN — CHECK RADAR',
+    guidance,
   };
 }
 

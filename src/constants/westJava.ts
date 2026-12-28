@@ -231,6 +231,16 @@ export const BMKG_WEST_JAVA_STATIONS: readonly BmkgWestJavaStation[] = [
     featured: true,
   },
   {
+    adm4: '32.75.03.1001',
+    name: 'Bekasi Utara',
+    kotkab: 'Kota Bekasi',
+    province: 'Jawa Barat',
+    latitude: -6.19,
+    longitude: 107.0037,
+    elevationM: 12,
+    zone: 'Jabodetabek Sea-Breeze Basin',
+  },
+  {
     adm4: '32.75.01.1001',
     name: 'Bekasi',
     kotkab: 'Kota Bekasi',

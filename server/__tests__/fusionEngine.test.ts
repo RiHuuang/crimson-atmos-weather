@@ -11,9 +11,12 @@ import {
   windToUv,
 } from '../fusionEngine.js';
 import {
+  analyzeTilePatch,
   classifyRainViewerPixel,
   computeRainEtaMinutes,
+  getRequiredTileOffsets,
   latLonToTilePixel,
+  stitchRadarTiles,
   unavailableRadarTelemetry,
 } from '../radarNowcast.js';
 import { findNearestBmkgStation, isInWestJavaRegion } from '../../src/constants/westJava.js';
@@ -30,7 +33,11 @@ import {
   fitCsgdFromEnsemble,
   sampleCsgdPdfCurve,
 } from '../atmosphericPhysics.js';
-import { stepKalmanBias } from '../../src/lib/groundTruthKalman.js';
+import {
+  applyLocalGroundTruthToHour,
+  stepKalmanBias,
+  type LocalVerificationStats,
+} from '../../src/lib/groundTruthKalman.js';
 import type { PreviousRunsPayload, RawUpstreamBundle } from '../upstreams.js';
 
 function makeHourlyTimes(hours = 192, startIso = '2026-12-21T00:00'): string[] {
@@ -1397,5 +1404,458 @@ describe('fusionEngine v2.0 7-Gate Meteorological Judgement Engine', () => {
     expect(pdf.points.some((p) => p.tier === 'drizzle')).toBe(true);
     expect(pdf.points.some((p) => p.tier === 'rain')).toBe(true);
     expect(pdf.points.some((p) => p.tier === 'heavy')).toBe(true);
+  });
+
+  it('prevents false CONFIRMED DRY during Bekasi Utara 06:38 saturated tropical warm rain while keeping bone-dry tropical mornings DRY', () => {
+    const nowMs = Date.now();
+    const nowHourMs = Math.floor(nowMs / 3600_000) * 3600_000;
+    const nowHourIso = new Date(nowHourMs).toISOString().slice(0, 16);
+    const times = makeHourlyTimes(48, nowHourIso);
+
+    const allModels = [
+      'ecmwf_ifs',
+      'ecmwf_aifs025_single',
+      'icon_seamless',
+      'gfs_seamless',
+      'ukmo_seamless',
+      'meteofrance_seamless',
+      'knmi_seamless',
+      'dmi_seamless',
+      'gem_seamless',
+      'jma_seamless',
+      'cma_grapes_global',
+    ];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+
+    for (const m of allModels) {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 26);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 25); // T-Td = 1°C, saturated!
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 94);
+      hourlyData[`cloud_cover_${m}`] = times.map(() => 98);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 60);
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 75);
+      // Only 2 of 11 models (ECMWF AIFS + GEM) wet at accIdx 1 (current hour 06:00-06:59); hour +10 (accIdx 11) completely dry!
+      const isWetModel = m === 'ecmwf_aifs025_single' || m === 'gem_seamless';
+      hourlyData[`precipitation_${m}`] = times.map((_, idx) => (idx === 1 && isWetModel ? 0.35 : 0));
+      hourlyData[`weather_code_${m}`] = times.map((_, idx) => (idx === 1 && isWetModel ? 61 : 3));
+    }
+
+    // 206-EPS mimicking Bekasi 06:38: 16% >= 0.30 mm, 30% in 0.08–0.28 mm (~46% drizzle >= 0.05 mm), p25=0, p50=0, p75=0.1, p90=0.5
+    // Hour +10 (accIdx 11) is bone dry (0% wet)!
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 100; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_ecmwf`] = times.map((_, idx) => {
+        if (idx !== 1) return 0;
+        if (k <= 16) return 0.35 + (k / 16) * 0.45;
+        if (k <= 46) return 0.08 + ((k - 16) / 30) * 0.18;
+        return 0;
+      });
+    }
+
+    // Flat-zero minutely_15 (coarse global NWP with no local radar)
+    const m15Times = [1, 2, 3, 4].map((step) =>
+      new Date(nowHourMs + step * 15 * 60_000).toISOString().slice(0, 16)
+    );
+    const m15Zeros = [0, 0, 0, 0];
+
+    // 5-point spatial ring with coastal diverging wind (C ~ -4.0) and peak 0.2 mm light trace
+    const makeRingPt = (windDirDeg: number, peakMm: number) => ({
+      latitude: -6.205,
+      longitude: 107.005,
+      timezone: 'UTC',
+      utc_offset_seconds: 0,
+      hourly: {
+        time: times,
+        precipitation_ecmwf_ifs: times.map((_, idx) => (idx === 1 ? peakMm : 0)),
+        precipitation_icon_seamless: times.map(() => 0),
+        precipitation_gfs_seamless: times.map(() => 0),
+        wind_speed_10m_ecmwf_ifs: times.map(() => 10),
+        wind_direction_10m_ecmwf_ifs: times.map(() => windDirDeg),
+      },
+    });
+
+    // Upper-air W -> E 30 km/h, moist RH700 = 73%
+    const upperAir = {
+      latitude: -6.205,
+      longitude: 107.005,
+      timezone: 'UTC',
+      utc_offset_seconds: 0,
+      hourly: {
+        time: times,
+        wind_speed_850hPa_gfs_seamless: times.map(() => 30),
+        wind_direction_850hPa_gfs_seamless: times.map(() => 270),
+        wind_speed_700hPa_gfs_seamless: times.map(() => 30),
+        wind_direction_700hPa_gfs_seamless: times.map(() => 270),
+        relative_humidity_850hPa_gfs_seamless: times.map(() => 84),
+        relative_humidity_700hPa_gfs_seamless: times.map(() => 73),
+        temperature_850hPa_gfs_seamless: times.map(() => 18),
+        temperature_700hPa_gfs_seamless: times.map(() => 10),
+      },
+    };
+
+    // WIHH Halim 14.5 km SW reporting Dry FEW020 26/25
+    const wihhDry = parseMetarObservation(
+      {
+        icaoId: 'WIHH',
+        name: 'Jakarta/Perdanakusum, JK, ID',
+        obsTime: Math.floor(nowMs / 1000) - 600,
+        rawOb: 'METAR WIHH 272330Z 23005KT 9999 FEW020 26/25 Q1012 NOSIG',
+        temp: 26,
+        dewp: 25,
+      },
+      14.5,
+      nowMs,
+      241
+    );
+
+    const fused = fuseWeatherSources(
+      {
+        multiModel: {
+          latitude: -6.205,
+          longitude: 107.005,
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          hourly: hourlyData,
+        },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: {
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          minutely_15: { time: m15Times, precipitation: m15Zeros, rain: m15Zeros },
+        },
+        airQuality: null,
+        metNorway: null,
+        bmkg: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: { host: 'https://tilecache.rainviewer.com', radar: { past: [{ time: Math.floor(nowMs / 1000), path: '/v2/radar/test' }] } } as unknown as RawUpstreamBundle['rainViewer'],
+        radarNowcast: unavailableRadarTelemetry(), // No Doppler coverage in Java tile!
+        spatialRing: [
+          makeRingPt(270, 0.2),
+          makeRingPt(180, 0.1), // N blows N (diverging!)
+          makeRingPt(0, 0.1),   // S blows S (diverging!)
+          makeRingPt(90, 0.2),  // W blows W (diverging!)
+          makeRingPt(270, 0.0), // E blows E (diverging!)
+        ],
+        upperAir,
+        backupObservations: { ...emptyBackupObservations(true), metar: wihhDry },
+        previousRuns: null,
+        backtestPeriodLabel: 'Bekasi Utara 06:38 regression',
+      },
+      { name: 'Kecamatan Bekasi Utara, Bekasi', admin1: 'Jawa Barat', country: 'Indonesia', latitude: -6.205, longitude: 107.005 }
+    );
+
+    const hNow = fused.hourly[0];
+    const hDryLater = fused.hourly[10];
+
+    // 1. Current Bekasi warm-rain hour MUST be RAIN_WATCH (NOT DRY / CONFIRMED DRY!)
+    expect(hNow.rainVerdict).toBe('RAIN_WATCH');
+    expect(hNow.consensusRainProb).toBeGreaterThanOrEqual(32);
+    expect(hNow.consensusRainProb).toBeLessThanOrEqual(52);
+    expect(hNow.selectiveVerdict).toBe('UNCERTAIN_ABSTAIN');
+    // 2. Saturated coastal outflow MUST NOT trigger physics veto or false sinking suppression
+    expect(hNow.judgementGates.some((g) => g.id === 'physics' && g.status === 'veto')).toBe(false);
+    // 3. Explicit radar-offline warning gate & partial audit status
+    expect(hNow.judgementGates.some((g) => g.id === 'radar' && g.status === 'warn')).toBe(true);
+    expect(fused.sourcesAudit.find((s) => s.id === 'rainviewer_radar')?.status).toBe('partial');
+    // 4. Distant 14.5 km humid dry METAR MUST be 'warn', NOT green 'pass'
+    expect(hNow.judgementGates.some((g) => g.id === 'metar' && g.status === 'warn')).toBe(true);
+    // 5. Bone-dry tropical hour later (0% EPS, 0 models wet, 0 spatial) MUST remain DRY!
+    expect(hDryLater.rainVerdict).toBe('DRY');
+    expect(hDryLater.consensusRainProb).toBeLessThanOrEqual(10);
+  });
+
+  it('decodes RainViewer Universal Blue dark navy heavy rain & stitches neighboring tile west of Bekasi Utara', () => {
+    // Dark navy heavy rain pixel observed live in Universal Blue (#004768)
+    expect(classifyRainViewerPixel(0, 71, 104, 255)).toBe(38);
+
+    // Bekasi Utara (-6.205, 107.005) sits near western edge (px ~ 11) of z=7 tile (102, 66)
+    const coords = latLonToTilePixel(-6.205, 107.005, 7);
+    expect(coords.tileX).toBe(102);
+    expect(coords.px).toBeLessThan(20);
+    const { dxList, dyList } = getRequiredTileOffsets(coords.px, coords.py, 37);
+    expect(dxList).toEqual([-1, 0]);
+    expect(dyList).toEqual([0]);
+
+    // Place a 43 dBZ yellow storm cluster on the WESTERN neighbor tile (dx=-1) ~20 px west of Bekasi
+    const westTile = new Uint8ClampedArray(256 * 256 * 4);
+    const centerTile = new Uint8ClampedArray(256 * 256 * 4);
+    for (let y = coords.py - 8; y <= coords.py + 8; y++) {
+      for (let x = 236; x <= 252; x++) {
+        const i = (y * 256 + x) * 4;
+        westTile[i] = 255;
+        westTile[i + 1] = 238;
+        westTile[i + 2] = 0;
+        westTile[i + 3] = 255;
+      }
+    }
+
+    const patch = stitchRadarTiles(
+      [
+        { dx: -1, dy: 0, rgba: westTile },
+        { dx: 0, dy: 0, rgba: centerTile },
+      ],
+      dxList,
+      dyList,
+      coords.px,
+      coords.py,
+      coords.kmPerPx
+    );
+    expect(patch).not.toBeNull();
+    expect(patch!.width).toBe(512);
+    // Wind FROM West (270°) -> storm in western tile is directly upwind and detected!
+    const sample = analyzeTilePatch(patch!, 270, true);
+    expect(sample.tileHasAnyEcho).toBe(true);
+    expect(sample.upwindMaxDbz).toBe(43);
+    expect(sample.upwindWetFrac).toBeGreaterThan(0.06);
+    expect(sample.nearestUpwindKm).not.toBeNull();
+  });
+
+  it('matches Bekasi Utara BMKG adm4 station and never awards vacuous 100% precision for 0 backtest rain calls', () => {
+    const nearest = findNearestBmkgStation(-6.205, 107.005);
+    expect(nearest?.station.adm4).toBe('32.75.03.1001');
+    expect(nearest?.station.name).toBe('Bekasi Utara');
+
+    // Backtest where actual rain occurs (0.5 mm) every 6h, but all 24h-ahead models predict 0 mm -> 0 calls made
+    const startMs = Date.now() - 8 * 86400_000;
+    const times = Array.from({ length: 180 }, (_, i) =>
+      new Date(startMs + i * 3600_000).toISOString().slice(0, 16)
+    );
+    const prevHourly: Record<string, (number | null)[] | string[]> = { time: times };
+    for (const m of ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless', 'meteofrance_seamless']) {
+      prevHourly[`precipitation_${m}`] = times.map((_, i) => (i % 6 === 0 ? 0.5 : 0));
+      prevHourly[`precipitation_previous_day1_${m}`] = times.map(() => 0);
+      prevHourly[`precipitation_previous_day2_${m}`] = times.map(() => 0);
+      prevHourly[`temperature_2m_${m}`] = times.map(() => 26);
+      prevHourly[`temperature_2m_previous_day1_${m}`] = times.map(() => 26);
+    }
+    const cal = calibrateFromPreviousRuns({ hourly: prevHourly } as PreviousRunsPayload, '0-call test');
+    expect(cal.summary.rainCallsMade).toBe(0);
+    expect(cal.summary.strictHourPrecisionPct).toBe(0);
+    expect(cal.summary.podPct).toBe(0);
+  });
+
+  it('keeps verdict badge, Exact %, reason text, Chow 3-state, Kalman bias, and live mPING check-ins 100% consistent', () => {
+    const nowMs = Date.UTC(2026, 11, 27, 23, 38, 0);
+    const curHourMs = Date.UTC(2026, 11, 27, 23, 0, 0);
+    const baseHour = {
+      epochMs: curHourMs,
+      consensusRainProb: 6,
+      vicinityRainProb: 0,
+      rainVerdict: 'DRY' as const,
+      judgementReason: 'Low rain risk (6%) across active models.',
+      judgementGates: [],
+      csgd: {
+        dryProbPct: 57,
+        drizzleOnsetProbPct: 43,
+        measurableRainProbPct: 27,
+        heavyRainProbPct: 3,
+        shapeK: 0.9,
+        scaleTheta: 0.6,
+        shiftDelta: 0.4,
+      },
+      dewSpreadC: 1.0,
+      cloudCover: 96,
+      cloudLowMidPct: 65,
+      kinematics: {
+        cloudSpeedKmh: 30,
+        cloudFromDeg: 270,
+        cloudToDeg: 90,
+        cloudVectorLabel: 'W → E · 30 km/h',
+        steeringLayerSource: '700_850hpa' as const,
+        airConvergence1e5: -4.0,
+        airMotionState: 'diverging_sinking' as const,
+        cloudBaseLclM: 378,
+        lclTempC: 24.5,
+        lclPressureHpa: 970,
+        cin: 10,
+        freezingLevelM: 4800,
+        microphysicsRegime: 'warm_coalescence' as const,
+        rh850Pct: 84,
+        rh700Pct: 73,
+        lapseRate850To700C: 5.5,
+        upwindAdvectionSignal: 0,
+        rainEtaMinutes: null,
+        mathSummary: 'Test',
+      },
+    };
+
+    const kalmanOnlyStats: LocalVerificationStats = {
+      totalReports: 6,
+      brierScore: 0.399,
+      hitCount: 1,
+      falseAlarmCount: 0,
+      missCount: 3,
+      correctDryCount: 2,
+      biasOffsetPct: 10,
+      recentReport: null,
+    };
+
+    // Even if raw verdict were DRY with 6% + 10% Kalman = 16% and 43% CSGD drizzle:
+    // MUST NEVER display "CONFIRMED DRY" or "Low rain risk (6%)"!
+    const eff1 = applyLocalGroundTruthToHour({
+      hour: baseHour,
+      stats: kalmanOnlyStats,
+      costLossProfile: 'strict',
+      radarCoverageActive: false,
+      nowMs,
+    });
+    expect(eff1.adjustedProbPct).toBe(16);
+    expect(eff1.badgeLabel).not.toBe('CONFIRMED DRY');
+    expect(eff1.badgeLabel).toBe('DRIZZLE RISK');
+    expect(eff1.selectiveDecision.state).toBe('UNCERTAIN_ABSTAIN');
+    expect(eff1.effectiveReason).toContain('16%');
+
+    // Fresh mPING "Rain" report 3 minutes ago IMMEDIATELY overrides current hour to RAINING NOW!
+    const liveRainStats: LocalVerificationStats = {
+      ...kalmanOnlyStats,
+      recentReport: {
+        id: 'rep-1',
+        timestampMs: nowMs - 3 * 60_000,
+        lat: -6.205,
+        lon: 107.005,
+        locationName: 'Bekasi Utara',
+        issuedProbPct: 16,
+        issuedMm: 0.1,
+        issuedVerdict: 'DRY',
+        observed: 'rain',
+      },
+    };
+    const effLive = applyLocalGroundTruthToHour({
+      hour: baseHour,
+      stats: liveRainStats,
+      costLossProfile: 'strict',
+      radarCoverageActive: false,
+      nowMs,
+    });
+    expect(effLive.liveCheckInActive).toBe(true);
+    expect(effLive.effectiveVerdict).toBe('WILL_RAIN');
+    expect(effLive.badgeLabel).toBe('RAINING NOW');
+    expect(effLive.adjustedProbPct).toBeGreaterThanOrEqual(90);
+    expect(effLive.selectiveDecision.state).toBe('DEFINITE_RAIN');
+
+    // Truly bone-dry clear hour STILL earns CONFIRMED DRY
+    const clearHour = {
+      ...baseHour,
+      consensusRainProb: 2,
+      dewSpreadC: 8.5,
+      cloudCover: 15,
+      cloudLowMidPct: 10,
+      csgd: {
+        dryProbPct: 99,
+        drizzleOnsetProbPct: 1,
+        measurableRainProbPct: 0,
+        heavyRainProbPct: 0,
+        shapeK: 0.5,
+        scaleTheta: 0.2,
+        shiftDelta: 1.5,
+      },
+      kinematics: { ...baseHour.kinematics, cloudBaseLclM: 1200 },
+    };
+    const effDry = applyLocalGroundTruthToHour({
+      hour: clearHour,
+      stats: {
+        totalReports: 0,
+        brierScore: null,
+        hitCount: 0,
+        falseAlarmCount: 0,
+        missCount: 0,
+        correctDryCount: 0,
+        biasOffsetPct: 0,
+        recentReport: null,
+      },
+      costLossProfile: 'strict',
+      radarCoverageActive: true,
+      nowMs,
+    });
+    expect(effDry.selectiveDecision.state).toBe('DEFINITE_DRY');
+    expect(effDry.badgeLabel).toBe('CONFIRMED DRY');
+  });
+
+  it('does NOT cirrus-veto live upwind WIHH -RA rain in Bekasi Utara when NWP underreports low/mid clouds (23%)', () => {
+    const nowMs = Date.now();
+    const nowHourIso = new Date(Math.floor(nowMs / 3600_000) * 3600_000).toISOString().slice(0, 16);
+    const times = makeHourlyTimes(192, nowHourIso);
+    const models = ['ecmwf_ifs', 'icon_seamless', 'gfs_seamless', 'ukmo_seamless'];
+    const hourlyData: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+
+    for (const m of models) {
+      hourlyData[`temperature_2m_${m}`] = times.map(() => 26.8);
+      hourlyData[`dew_point_2m_${m}`] = times.map(() => 24.1);
+      hourlyData[`relative_humidity_2m_${m}`] = times.map(() => 85);
+      hourlyData[`cloud_cover_${m}`] = times.map(() => 88);
+      hourlyData[`cloud_cover_low_${m}`] = times.map(() => 12); // NWP underreports low+mid = 23% < 30%
+      hourlyData[`cloud_cover_mid_${m}`] = times.map(() => 11);
+      hourlyData[`precipitation_${m}`] = times.map(() => 0.05);
+      hourlyData[`rain_${m}`] = times.map(() => 0.05);
+      hourlyData[`showers_${m}`] = times.map(() => 0);
+      hourlyData[`weather_code_${m}`] = times.map(() => 3);
+    }
+
+    const ensHourly: { time: string[]; [key: string]: (number | null)[] | string[] } = { time: times };
+    for (let k = 1; k <= 50; k++) {
+      ensHourly[`precipitation_member${String(k).padStart(2, '0')}_ecmwf`] = times.map(() =>
+        k <= 7 ? 0.35 : k <= 18 ? 0.08 : 0
+      );
+    }
+
+    const wihhUpwindRain = parseMetarObservation(
+      {
+        icaoId: 'WIHH',
+        name: 'Jakarta/Perdanakusum, JK, ID',
+        obsTime: Math.floor(nowMs / 1000) - 300,
+        rawOb: 'METAR WIHH 280000Z 24006KT 9999 -RA FEW020 26/25 Q1012 NOSIG',
+        temp: 26,
+        dewp: 25,
+      },
+      14.4,
+      nowMs,
+      241
+    );
+
+    const fused = fuseWeatherSources(
+      {
+        multiModel: { latitude: -6.205, longitude: 107.005, timezone: 'UTC', utc_offset_seconds: 0, hourly: hourlyData },
+        ensemble: { utc_offset_seconds: 0, hourly: ensHourly },
+        currentAndNowcast: null,
+        airQuality: null,
+        metNorway: null,
+        bmkg: null,
+        usNws: null,
+        sevenTimer: null,
+        rainViewer: null,
+        radarNowcast: unavailableRadarTelemetry(),
+        spatialRing: null,
+        upperAir: {
+          latitude: -6.205,
+          longitude: 107.005,
+          timezone: 'UTC',
+          utc_offset_seconds: 0,
+          hourly: {
+            time: times,
+            wind_speed_850hPa_gfs_seamless: times.map(() => 28),
+            wind_direction_850hPa_gfs_seamless: times.map(() => 270),
+            wind_speed_700hPa_gfs_seamless: times.map(() => 28),
+            wind_direction_700hPa_gfs_seamless: times.map(() => 270),
+            relative_humidity_850hPa_gfs_seamless: times.map(() => 82),
+            relative_humidity_700hPa_gfs_seamless: times.map(() => 69),
+            temperature_850hPa_gfs_seamless: times.map(() => 18),
+            temperature_700hPa_gfs_seamless: times.map(() => 10),
+          },
+        },
+        backupObservations: { ...emptyBackupObservations(true), metar: wihhUpwindRain },
+        previousRuns: null,
+        backtestPeriodLabel: 'Bekasi 07:00 live WIHH -RA regression',
+      },
+      { name: 'Kecamatan Bekasi Utara, Bekasi', admin1: 'Jawa Barat', country: 'Indonesia', latitude: -6.205, longitude: 107.005 }
+    );
+
+    const hNow = fused.hourly[0];
+    expect(hNow.judgementGates.some((g) => g.id === 'physics' && g.status === 'veto')).toBe(false);
+    expect(hNow.rainVerdict).toBe('RAIN_WATCH');
+    expect(hNow.consensusRainProb).toBeGreaterThanOrEqual(40);
+    expect(hNow.consensusRainProb).toBeLessThanOrEqual(52);
+    expect(hNow.selectiveVerdict).toBe('UNCERTAIN_ABSTAIN');
+    expect(hNow.judgementReason).toContain('WIHH');
   });
 });
