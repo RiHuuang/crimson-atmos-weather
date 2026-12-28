@@ -448,13 +448,19 @@ export default function App() {
   return (
     <div className="bg-grain relative min-h-screen pb-14">
       <div className="relative z-10 mx-auto flex max-w-[1280px] flex-col gap-4 px-4 pt-[max(0.75rem,env(safe-area-inset-top,0px))] sm:px-6 lg:px-8">
-        {/* Compact Single-Row Scroll-Aware Header */}
-        <header className="crimson-top-bar maroon-glass sticky top-[calc(env(safe-area-inset-top,0px)+0.5rem)] z-40 flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 sm:px-3">
-          {/* Brand */}
+        {/* Compact Single-Row Scroll-Aware Header (expands Search full-width on mobile when active) */}
+        <header
+          className={`crimson-top-bar maroon-glass sticky top-[calc(env(safe-area-inset-top,0px)+0.5rem)] z-40 flex items-center justify-between gap-2 rounded-2xl px-2.5 py-2 sm:px-3 ${
+            searchOpen ? 'max-sm:bg-[#17060b] max-sm:backdrop-blur-none' : ''
+          }`}
+        >
+          {/* Brand (hidden on mobile while typing in search to give full width) */}
           <button
             type="button"
             onClick={() => setActiveTab('dashboard')}
-            className="flex shrink-0 items-center gap-2 rounded-xl pr-1 text-left cursor-pointer"
+            className={`flex shrink-0 items-center gap-2 rounded-xl pr-1 text-left cursor-pointer ${
+              searchOpen ? 'hidden sm:flex' : ''
+            }`}
             aria-label="Crimson Atmos home"
           >
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-[#D9385A] via-[#800020] to-[#3B0614] shadow-[0_6px_16px_rgba(217,56,90,0.4)]">
@@ -471,8 +477,11 @@ export default function App() {
           </button>
 
           {/* Semantic City Search */}
-          <search ref={searchBoxRef} className="relative flex-1 min-w-0 max-w-[420px]">
-            <div className="flex min-h-[40px] items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/75 px-3 focus-within:border-[var(--border-strong)] transition-colors">
+          <search
+            ref={searchBoxRef}
+            className={`relative flex-1 min-w-0 ${searchOpen ? 'flex items-center gap-2 sm:block sm:max-w-[420px]' : 'max-w-[420px]'}`}
+          >
+            <div className="search-pill flex min-h-[42px] flex-1 items-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[#14040A]/90 px-3 transition-colors">
               <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" aria-hidden="true" />
               <label htmlFor="city-search-input" className="sr-only">
                 Search city
@@ -480,6 +489,9 @@ export default function App() {
               <input
                 id="city-search-input"
                 type="search"
+                inputMode="search"
+                enterKeyHint="search"
+                autoComplete="off"
                 value={query}
                 onFocus={() => setSearchOpen(true)}
                 onChange={(e) => {
@@ -487,14 +499,19 @@ export default function App() {
                   setSearchOpen(true);
                 }}
                 placeholder="Search city…"
-                className="w-full min-w-0 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                className="search-input w-full min-w-0 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
               />
-              {searching && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />}
-              {query && (
+              {searching && (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />
+              )}
+              {query && !searching && (
                 <button
                   type="button"
-                  onClick={() => setQuery('')}
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                  onClick={() => {
+                    setQuery('');
+                    document.getElementById('city-search-input')?.focus();
+                  }}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-white/10 text-[var(--text-primary)] hover:bg-white/20 cursor-pointer"
                   aria-label="Clear search"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -502,44 +519,89 @@ export default function App() {
               )}
             </div>
 
+            {searchOpen && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchOpen(false);
+                  (document.activeElement as HTMLElement | null)?.blur?.();
+                }}
+                className="shrink-0 rounded-xl px-2.5 py-2 text-xs font-semibold text-[var(--accent-warm)] hover:text-[var(--text-primary)] cursor-pointer sm:hidden"
+              >
+                Cancel
+              </button>
+            )}
+
             <AnimatePresence>
-              {searchOpen && (searchResults.length > 0 || query.trim().length < 2) && (
-                <motion.div
-                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
-                  animate={{ opacity: 1, y: 0, scale: 1 }}
-                  exit={{ opacity: 0, y: 4, scale: 0.98 }}
-                  transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
-                  className="maroon-glass absolute inset-x-0 top-12 z-50 overflow-hidden rounded-2xl p-1.5 shadow-2xl"
-                >
-                  <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                    {query.trim().length < 2 ? 'Quick Cities' : 'Search Results'}
-                  </div>
-                  {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
-                    <button
-                      key={`${city.name}-${city.latitude}-${city.longitude}`}
-                      type="button"
-                      onClick={() => handleChooseCity(city)}
-                      className="flex min-h-[40px] w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors hover:bg-[var(--maroon-primary)]/55 cursor-pointer"
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <MapPin className="h-3.5 w-3.5 shrink-0 text-[var(--accent-warm)]" aria-hidden="true" />
-                        <span className="truncate font-semibold text-[var(--text-primary)]">
-                          {city.name}
+              {searchOpen && (
+                <>
+                  {/* Dark backdrop scrim on mobile so background text never bleeds through */}
+                  <motion.div
+                    initial={{ opacity: 0 }}
+                    animate={{ opacity: 1 }}
+                    exit={{ opacity: 0 }}
+                    transition={{ duration: 0.16 }}
+                    onClick={() => setSearchOpen(false)}
+                    className="fixed inset-0 z-40 bg-black/65 sm:hidden"
+                    aria-hidden="true"
+                  />
+
+                  <motion.div
+                    initial={{ opacity: 0, y: 6, scale: 0.99 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 4, scale: 0.99 }}
+                    transition={{ duration: 0.18, ease: EASE_OUT_EXPO }}
+                    className="maroon-surface-solid fixed left-3 right-3 top-[calc(env(safe-area-inset-top,0px)+4.65rem)] z-50 max-h-[46dvh] overflow-y-auto overscroll-contain rounded-2xl p-2 sm:absolute sm:left-0 sm:right-0 sm:top-13 sm:max-h-[380px]"
+                  >
+                    <div className="sticky -top-2 z-10 -mx-2 -mt-2 mb-1 flex items-center justify-between border-b border-white/[0.08] bg-[#17060b] px-3.5 py-2 text-[10px] font-bold uppercase tracking-wider text-[var(--accent-warm)]">
+                      <span>{query.trim().length < 2 ? 'Quick Cities' : 'Search Results'}</span>
+                      {query.trim().length >= 2 && !searching && (
+                        <span className="font-mono-num text-[var(--text-muted)]">
+                          {searchResults.length} found
                         </span>
-                      </span>
-                      <span className="truncate text-[10px] text-[var(--text-secondary)]">
-                        {city.admin1 ? `${city.admin1}, ` : ''}
-                        {city.country}
-                      </span>
-                    </button>
-                  ))}
-                </motion.div>
+                      )}
+                    </div>
+
+                    {query.trim().length >= 2 && searching && searchResults.length === 0 ? (
+                      <div className="flex items-center justify-center gap-2 px-3 py-6 text-xs text-[var(--text-secondary)]">
+                        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-warm)]" aria-hidden="true" />
+                        Searching places…
+                      </div>
+                    ) : query.trim().length >= 2 && !searching && searchResults.length === 0 ? (
+                      <div className="px-3 py-6 text-center text-xs text-[var(--text-secondary)]">
+                        No matching city found for “{query.trim()}”.
+                      </div>
+                    ) : (
+                      <div className="flex flex-col gap-0.5">
+                        {(query.trim().length < 2 ? PRESET_CITIES : searchResults).map((city) => (
+                          <button
+                            key={`${city.name}-${city.latitude}-${city.longitude}`}
+                            type="button"
+                            onClick={() => handleChooseCity(city)}
+                            className="flex min-h-[48px] w-full items-center gap-3 rounded-xl px-3 py-2 text-left transition-colors hover:bg-[var(--maroon-primary)]/70 active:bg-[var(--maroon-primary)] cursor-pointer"
+                          >
+                            <MapPin className="h-4 w-4 shrink-0 text-[var(--accent-warm)]" aria-hidden="true" />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm font-semibold text-[var(--text-primary)]">
+                                {city.name}
+                              </div>
+                              <div className="truncate text-xs text-[var(--text-secondary)]">
+                                {city.admin1 ? `${city.admin1}, ` : ''}
+                                {city.country}
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </motion.div>
+                </>
               )}
             </AnimatePresence>
           </search>
 
-          {/* Compact Action Controls */}
-          <div className="flex shrink-0 items-center gap-1.5">
+          {/* Compact Action Controls (hidden on mobile while typing in search) */}
+          <div className={`flex shrink-0 items-center gap-1.5 ${searchOpen ? 'hidden sm:flex' : ''}`}>
             <button
               type="button"
               onClick={handleUseMyLocation}

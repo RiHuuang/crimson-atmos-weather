@@ -113,9 +113,32 @@ body {
   transition: background-color 480ms var(--ease-in-out-quint), color 320ms var(--ease-out-expo);
 }
 
-:where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
+:where(a, button, select, textarea, summary, [tabindex]):focus-visible,
+:where(input:not(.search-input)):focus-visible {
   outline: 2px solid var(--accent-warm);
   outline-offset: 2px;
+}
+
+.search-input::-webkit-search-cancel-button,
+.search-input::-webkit-search-decoration,
+.search-input::-webkit-search-results-button,
+.search-input::-webkit-search-results-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+  display: none;
+}
+
+.search-pill:focus-within {
+  border-color: var(--border-strong);
+  box-shadow: 0 0 0 2px rgba(243, 166, 142, 0.25);
+}
+
+.maroon-surface-solid {
+  background: #17060b;
+  border: 1px solid rgba(243, 166, 142, 0.28);
+  box-shadow:
+    0 24px 60px -12px rgba(0, 0, 0, 0.92),
+    inset 0 1px 0 0 rgba(255, 232, 224, 0.08);
 }
 
 /* Compact scroll-aware top bar (content-first noise reduction) */

@@ -108,17 +108,17 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
         </div>
 
         {/* Center Temperature Showcase */}
-        <div className="my-4 flex items-center justify-between gap-4">
-          <div className="flex items-end gap-3">
+        <div className="my-4 flex items-center justify-between gap-3">
+          <div className="flex items-end gap-3 min-w-0">
             <AnimatedNumber
               value={convert(data.current.tempC)}
               decimals={0}
               suffix="°"
-              className="font-display bg-gradient-to-b from-[#FFF7F3] via-[#FFE2D6] to-[#F3A68E] bg-clip-text text-[68px] font-semibold leading-none tracking-tighter text-transparent sm:text-[80px]"
+              className="font-display shrink-0 bg-gradient-to-b from-[#FFF7F3] via-[#FFE2D6] to-[#F3A68E] bg-clip-text text-[64px] font-semibold leading-none tracking-tighter text-transparent sm:text-[80px]"
             />
-            <div className="mb-1.5 space-y-1">
-              <div className="inline-flex items-center gap-1 rounded-full bg-[#1C060D]/55 px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-                <span>Feels like</span>
+            <div className="mb-1.5 flex flex-col gap-1 min-w-0">
+              <div className="inline-flex w-fit items-center gap-1 whitespace-nowrap rounded-full bg-[#1C060D]/65 px-2.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                <span>Feels</span>
                 <AnimatedNumber
                   value={convert(data.current.feelsLikeC)}
                   suffix="°"
@@ -126,10 +126,10 @@ export const HeroWeatherWidget: React.FC<HeroWeatherWidgetProps> = ({
                 />
               </div>
               {today && (
-                <div className="flex items-center gap-2 pl-1 text-xs font-medium text-[var(--text-secondary)]">
-                  <span>High {Math.round(convert(today.tempMaxC))}°</span>
+                <div className="flex items-center gap-1.5 whitespace-nowrap pl-1 text-xs font-medium text-[var(--text-secondary)]">
+                  <span>H {Math.round(convert(today.tempMaxC))}°</span>
                   <span className="text-[var(--text-muted)]">·</span>
-                  <span>Low {Math.round(convert(today.tempMinC))}°</span>
+                  <span>L {Math.round(convert(today.tempMinC))}°</span>
                 </div>
               )}
             </div>
